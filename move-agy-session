@@ -364,9 +364,14 @@ def account_cache_values(state):
     return metadata, last
 
 
-def update_account_cache(root, session_id, entry, last_entries, source):
+def update_account_cache(root, session_id, entry, last_entries, source, expected, written):
+    """expected: the source entry as first read, or the destination's last_conversations values before the move."""
     def update_metadata(metadata):
         conversations = dict(metadata["conversations"])
+        if source and (session_id in conversations, conversations.get(session_id)) != expected[0]:
+            raise CacheError(f"conversation {session_id} changed in {root} during the move")
+        if not source and session_id in conversations:
+            raise CacheError(f"conversation {session_id} appeared in {root} during the move")
         if source:
             conversations.pop(session_id, None)
         else:
@@ -377,48 +382,42 @@ def update_account_cache(root, session_id, entry, last_entries, source):
     def update_last(last):
         if source:
             return {cwd: value for cwd, value in last.items() if value != session_id}
+        if {cwd: (cwd in last, last.get(cwd)) for cwd in last_entries} != expected[1]:
+            raise CacheError(f"recent conversations changed in {root} during the move")
         last.update(last_entries)
         return last
 
-    atomic_json(root / JSON_FILES[0], update_metadata)
-    atomic_json(root / JSON_FILES[1], update_last)
+    for relative, update in ((JSON_FILES[0], update_metadata), (JSON_FILES[1], update_last)):
+        written.append((root, relative))
+        atomic_json(root / relative, update)
 
 
-def rollback_account_cache(root, session_id, source, original_entry, had_entry,
-                           original_last_entries, destination_last_before, entry):
+def rollback_account_cache(root, relatives, session_id, source, original_entry, had_entry,
+                           original_last_entries, entry):
+    """Undo only this run's change to each file it recorded, and only where the key still holds this run's value."""
     def restore_metadata(metadata):
         conversations = dict(metadata["conversations"])
-        if source and had_entry:
+        if source and had_entry and session_id not in conversations:
             conversations[session_id] = original_entry
-        elif source:
-            conversations.pop(session_id, None)
-        elif conversations.get(session_id) == entry:
+        elif not source and conversations.get(session_id) == entry:
             conversations.pop(session_id, None)
         metadata["conversations"] = conversations
         return metadata
 
     def restore_last(last):
         if source:
-            for cwd, value in list(last.items()):
-                if value == session_id:
-                    last.pop(cwd)
-            last.update(original_last_entries)
+            for cwd, value in original_last_entries.items():
+                last.setdefault(cwd, value)
             return last
-        for cwd in destination_last_before:
-            if last.get(cwd) != session_id:
-                continue
-            had_previous, previous = destination_last_before[cwd]
-            if not had_previous:
-                last.pop(cwd, None)
-            else:
-                last[cwd] = previous
-        return last
+        return {cwd: value for cwd, value in last.items()
+                if not (cwd in original_last_entries and value == session_id)}
 
+    restorers = {JSON_FILES[0]: restore_metadata, JSON_FILES[1]: restore_last}
     errors = []
-    for relative, update in ((JSON_FILES[0], restore_metadata), (JSON_FILES[1], restore_last)):
+    for relative in relatives:
         path = root / relative
         try:
-            atomic_json(path, update)
+            atomic_json(path, restorers[relative])
         except BaseException as error:
             errors.append(f"{path}: {error}")
     return errors
@@ -509,25 +508,26 @@ def move(session_id, target, dry, force):
     stage = Path(tempfile.mkdtemp(prefix=f".move-agy-session-{session_id}-", dir=destination))
     source_files = source_snapshot(sources, source)
     installed = []
-    cache_roots = []
+    written = []
     try:
         staged = copy_artifacts(sources, source, stage)
         install_artifacts(staged, destination, installed)
-        cache_roots.append(destination)
-        update_account_cache(destination, session_id, entry, last_entries, False)
-        cache_roots.append(source)
-        update_account_cache(source, session_id, entry, last_entries, True)
+        update_account_cache(destination, session_id, entry, last_entries, False,
+                             (None, original_destination_last), written)
+        update_account_cache(source, session_id, entry, last_entries, True,
+                             ((had_source_entry, original_source_entry), None), written)
         if source_snapshot(sources, source) != source_files:
             raise OSError("source artifacts changed during move")
         check_accounts_busy(source_name, source, target, destination, force)
     except BaseException as error:
         rollback_errors = []
         rollback_status = []
-        for root in reversed(cache_roots):
+        for root in dict.fromkeys(root for root, _ in reversed(written)):
             role = "source" if root == source else "destination"
-            errors = rollback_account_cache(root, session_id, root == source,
+            relatives = [relative for written_root, relative in written if written_root == root]
+            errors = rollback_account_cache(root, relatives, session_id, root == source,
                                             original_source_entry, had_source_entry,
-                                            original_source_last, original_destination_last, entry)
+                                            original_source_last if root == source else last_entries, entry)
             outcome = "cache restored" if not errors else "cache rollback failed"
             rollback_status.append(f"{role} {outcome} for {root}")
             rollback_status.extend(errors)

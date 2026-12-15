@@ -103,7 +103,7 @@ Move an Antigravity CLI conversation between local accounts with [move-agy-sessi
 ln -s "$PWD/move-agy-session" ~/.local/bin/
 ```
 
-Run `move-agy-session` for the picker, or `move-agy-session <id> <account>` to move directly. Add `-n` to preview. The move refuses while agy runs in either account; `--force` accepts the risk. Any destination artifact or cache entry for that id is refused, even with `--force`. The move carries the database and sidecars, annotations, implicit state, presence lock, brain directory, and matching entries in both conversation caches. From the picker it then resumes the conversation under the destination account; with `<id> <account>` it prints the resume command, and `--resume` opens it as the picker does.
+Run `move-agy-session` for the picker, or `move-agy-session <id> <account>` to move directly. Add `-n` to preview. The move refuses while agy runs in either account, checked before the copy and again before the source is deleted; `--force` accepts the risk. agy takes no lock, so an agy started in the moment between those checks and a cache write can still lose that one write: quit agy in both accounts first. Any destination artifact or cache entry for that id is refused, even with `--force`. The move carries the database and sidecars, annotations, implicit state, presence lock, brain directory, and matching entries in both conversation caches. From the picker it then resumes the conversation under the destination account; with `<id> <account>` it prints the resume command, and `--resume` opens it as the picker does.
 
 ## Accounts
 

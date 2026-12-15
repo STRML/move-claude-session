@@ -320,6 +320,57 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertEqual(saved["unrelated"], {"title": "added during move"})
         self.assertIn(SID, saved)
 
+    def test_source_entry_changed_mid_move_refuses_and_keeps_the_new_entry(self):
+        module = load_mover()
+        original_write = module.atomic_json
+        source_cache = Path(self.default, "cache", "conversation_metadata.json")
+        changed = {"summary": {"Title": "renamed while moving"}}
+
+        def change_source_entry(path, value, expected=None):
+            if Path(path) == source_cache:
+                current = json.loads(source_cache.read_text())
+                current["conversations"][SID] = changed
+                source_cache.write_text(json.dumps(current))
+            return original_write(path, value)
+
+        with mock.patch.object(module, "atomic_json", side_effect=change_source_entry):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    module.move(SID, "sigint", False, True)
+        self.assertEqual(json.loads(source_cache.read_text())["conversations"][SID], changed)
+        destination_cache = Path(self.other, "cache", "conversation_metadata.json")
+        if destination_cache.exists():
+            self.assertNotIn(SID, json.loads(destination_cache.read_text())["conversations"])
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
+        self.assertTrue(Path(self.default, "conversations", SID + ".db").exists())
+
+    def test_rollback_leaves_caches_this_run_never_wrote(self):
+        module = load_mover()
+        original_copy = module.copy_artifacts
+        source_last = Path(self.default, "cache", "last_conversations.json")
+        source_cache = Path(self.default, "cache", "conversation_metadata.json")
+
+        def change_source_last(*args):
+            staged = original_copy(*args)
+            current = json.loads(source_last.read_text())
+            current[str(self.workspace)] = "newer-conversation"
+            source_last.write_text(json.dumps(current))
+            return staged
+
+        original_write = module.atomic_json
+
+        def fail_destination_metadata(path, value, expected=None):
+            if Path(path) == source_cache:
+                raise OSError("disk full")
+            return original_write(path, value)
+
+        with mock.patch.object(module, "copy_artifacts", side_effect=change_source_last), \
+                mock.patch.object(module, "atomic_json", side_effect=fail_destination_metadata), \
+                mock.patch.dict(os.environ, {"HOME": self.home}):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                module.move(SID, "sigint", False, True)
+        self.assertEqual(json.loads(source_last.read_text())[str(self.workspace)], "newer-conversation")
+
     def test_interrupt_before_cache_commit_removes_installed_copy(self):
         module = load_mover()
         original_write = module.atomic_json
