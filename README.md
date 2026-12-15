@@ -103,7 +103,7 @@ Move an Antigravity CLI conversation between local accounts with [move-agy-sessi
 ln -s "$PWD/move-agy-session" ~/.local/bin/
 ```
 
-Run `move-agy-session` for the picker, or `move-agy-session <id> <account>` to move directly. Add `-n` to preview or `--force` to overwrite destination files and move a running conversation. It carries the database and sidecars, annotations, implicit state, presence lock, brain directory, and matching entries in both conversation caches. It then resumes the conversation under the destination account.
+Run `move-agy-session` for the picker, or `move-agy-session <id> <account>` to move directly. Add `-n` to preview or `--force` to move a running conversation. Any destination artifact or cache entry for that id is refused, even with `--force`. The move carries the database and sidecars, annotations, implicit state, presence lock, brain directory, and matching entries in both conversation caches. It then resumes the conversation under the destination account.
 
 ## Accounts
 
@@ -349,7 +349,7 @@ Most of this is documented Claude Code behavior. Titles are the exception: Claud
 ## Tests
 
 ```sh
-python3 -m unittest discover tests
+python3 -m unittest discover -v tests
 ```
 
 The tests build a fake home directory with three accounts and made-up sessions (`tests/fixture.py`), drive the picker through a real pseudo-terminal, and check what moved and how `claude` was launched. The screenshots come from the same fixture: `vhs demo/demo.tape` re-renders them.

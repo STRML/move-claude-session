@@ -1,4 +1,8 @@
+import contextlib
+import io
 import json
+import importlib.machinery
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -6,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "move-agy-session")
@@ -23,12 +28,16 @@ class AgyMoveE2E(unittest.TestCase):
         self.other = os.path.join(self.other_home, ".gemini", "antigravity-cli")
         self.workspace = Path(self.home, "work", "project")
         os.makedirs(self.workspace)
-        self.env = dict(os.environ, HOME=self.home, AGY_TEST_NO_EXEC="1")
+        self.env = dict(os.environ, HOME=self.home)
         self.env["PATH"] = os.path.join(self.tmp, "bin") + os.pathsep + "/usr/bin:/usr/sbin:/bin"
         os.makedirs(self.env["PATH"].split(os.pathsep)[0])
         for root in (self.default, self.other):
             for subdir in ("conversations", "annotations", "implicit", "presence", "brain", "cache"):
                 os.makedirs(os.path.join(root, subdir), exist_ok=True)
+        for binary in ("agy", "agy-sigint"):
+            launcher = os.path.join(self.env["PATH"].split(os.pathsep)[0], binary)
+            self.write_launcher(launcher)
+            os.chmod(launcher, 0o755)
         self.write_conversation(self.default)
 
     def tearDown(self):
@@ -105,7 +114,7 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertIn("unknown", result.stderr.lower())
         self.assertEqual(before, self.snapshot())
 
-    def test_destination_collision_refuses_and_force_overwrites(self):
+    def test_destination_collision_always_refuses_even_with_force(self):
         db = os.path.join(self.other, "conversations", SID + ".db")
         with open(db, "wb") as fh:
             fh.write(b"old")
@@ -115,9 +124,239 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertIn("destination", refused.stderr.lower())
         self.assertEqual(before, self.snapshot())
         moved = self.run_cli("--force", SID, "sigint")
-        self.assertEqual(moved.returncode, 0, moved.stderr)
+        self.assertNotEqual(moved.returncode, 0)
+        self.assertIn("destination", moved.stderr.lower())
         with open(db, "rb") as fh:
-            self.assertEqual(fh.read(), b"database")
+            self.assertEqual(fh.read(), b"old")
+        self.assertEqual(before, self.snapshot())
+
+    def test_orphan_sidecars_and_metadata_entry_always_refuse(self):
+        paths = (
+            (os.path.join(self.other, "conversations", SID + ".db-wal"), False),
+            (os.path.join(self.other, "conversations", SID + ".db-shm"), False),
+            (os.path.join(self.other, "annotations", SID + ".pbtxt"), False),
+            (os.path.join(self.other, "implicit", SID + ".pb"), False),
+            (os.path.join(self.other, "presence", SID + ".lock"), False),
+            (os.path.join(self.other, "brain", SID), True),
+        )
+        for path, directory in paths:
+            with self.subTest(path=path):
+                if directory:
+                    os.makedirs(path)
+                else:
+                    Path(path).write_bytes(b"orphan")
+                before = self.snapshot()
+                result = self.run_cli("--force", SID, "sigint")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("destination", result.stderr.lower())
+                self.assertEqual(before, self.snapshot())
+                if directory:
+                    shutil.rmtree(path)
+                else:
+                    os.unlink(path)
+        metadata = os.path.join(self.other, "cache", "conversation_metadata.json")
+        Path(metadata).write_text(json.dumps({"conversations": {SID: {"Title": "old"}}}))
+        before = self.snapshot()
+        result = self.run_cli("--force", SID, "sigint")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("destination", result.stderr.lower())
+        self.assertEqual(before, self.snapshot())
+        Path(metadata).write_text(json.dumps({"conversations": {}}))
+        last_cache = os.path.join(self.other, "cache", "last_conversations.json")
+        Path(last_cache).write_text(json.dumps({str(self.workspace): SID}))
+        before = self.snapshot()
+        result = self.run_cli("--force", SID, "sigint")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("destination", result.stderr.lower())
+        self.assertEqual(before, self.snapshot())
+
+    def test_symlinked_roots_refuse_without_modifying_shared_files(self):
+        aliases = (("alias", self.default), ("nested", os.path.join(self.default, "conversations")))
+        for name, real_root in aliases:
+            with self.subTest(name=name):
+                alias_home = os.path.join(self.home, ".agy-" + name)
+                os.makedirs(os.path.join(alias_home, ".gemini"))
+                os.symlink(real_root, os.path.join(alias_home, ".gemini", "antigravity-cli"))
+                before = self.snapshot()
+                result = self.run_cli("--force", SID, name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("overlap", result.stderr.lower())
+                self.assertEqual(before, self.snapshot())
+                shutil.rmtree(alias_home)
+
+    def test_bad_cache_stops_move_but_listing_omits_title(self):
+        cache = os.path.join(self.default, "cache", "conversation_metadata.json")
+        Path(cache).write_text('{"conversations": null}')
+        before = self.snapshot()
+        result = self.run_cli(SID, "sigint")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cache", result.stderr.lower())
+        self.assertEqual(before, self.snapshot())
+        listed = self.run_cli("--list")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn(SID, listed.stdout)
+        self.assertNotIn("Speed up CI", listed.stdout)
+        Path(cache).write_text("not JSON")
+        result = self.run_cli(SID, "sigint")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cache", result.stderr.lower())
+        Path(cache).unlink()
+        Path(cache).mkdir()
+        before = self.snapshot()
+        result = self.run_cli(SID, "sigint")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cache", result.stderr.lower())
+        self.assertEqual(before, self.snapshot())
+
+    def test_destination_bad_cache_stops_before_any_write(self):
+        cache = os.path.join(self.other, "cache", "conversation_metadata.json")
+        Path(cache).write_text('{"conversations": null}')
+        before = self.snapshot()
+        result = self.run_cli(SID, "sigint")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cache", result.stderr.lower())
+        self.assertEqual(before, self.snapshot())
+
+    def test_lsof_unknown_results_refuse_unless_forced(self):
+        lsof = os.path.join(self.env["PATH"].split(os.pathsep)[0], "lsof")
+        Path(lsof).write_text("#!/bin/sh\nprintf '%s' \"$FAKE_LSOF_OUT\"\nexit \"$FAKE_LSOF_EXIT\"\n")
+        os.chmod(lsof, 0o755)
+        self.env["FAKE_LSOF_EXIT"] = "2"
+        self.env["FAKE_LSOF_OUT"] = ""
+        before = self.snapshot()
+        result = self.run_cli(SID, "sigint")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lsof", result.stderr.lower())
+        self.assertEqual(before, self.snapshot())
+        forced = self.run_cli("--force", SID, "sigint")
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+
+    def test_lsof_pid_refuses_and_exit_one_without_output_allows_move(self):
+        lsof = os.path.join(self.env["PATH"].split(os.pathsep)[0], "lsof")
+        Path(lsof).write_text("#!/bin/sh\nprintf '%s' \"$FAKE_LSOF_OUT\"\nexit \"$FAKE_LSOF_EXIT\"\n")
+        os.chmod(lsof, 0o755)
+        self.env["FAKE_LSOF_EXIT"] = "0"
+        self.env["FAKE_LSOF_OUT"] = "1234"
+        before = self.snapshot()
+        result = self.run_cli(SID, "sigint")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1234", result.stderr)
+        self.assertEqual(before, self.snapshot())
+        self.env["FAKE_LSOF_EXIT"] = "1"
+        self.env["FAKE_LSOF_OUT"] = "permission denied"
+        failed_check = self.run_cli(SID, "sigint")
+        self.assertNotEqual(failed_check.returncode, 0)
+        self.assertIn("permission denied", failed_check.stderr.lower())
+        self.assertEqual(before, self.snapshot())
+        self.env["FAKE_LSOF_EXIT"] = "1"
+        self.env["FAKE_LSOF_OUT"] = ""
+        moved = self.run_cli(SID, "sigint")
+        self.assertEqual(moved.returncode, 0, moved.stderr)
+
+    def test_source_and_destination_cache_changes_abort_move(self):
+        module = load_mover()
+        original = Path(os.path.join(self.default, "cache", "conversation_metadata.json")).read_bytes()
+        original_write = module.atomic_json
+
+        def change_source_then_write(path, value):
+            if str(path).endswith("conversation_metadata.json") and str(path).startswith(self.other):
+                Path(os.path.join(self.default, "cache", "conversation_metadata.json")).write_bytes(original + b" ")
+            return original_write(path, value)
+
+        before_destination = Path(os.path.join(self.other, "conversations", SID + ".db"))
+        with mock.patch.object(module, "atomic_json", side_effect=change_source_then_write):
+            with self.assertRaises(SystemExit):
+                with mock.patch.dict(os.environ, {"HOME": self.home}):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        module.move(SID, "sigint", False, True)
+        self.assertFalse(before_destination.exists())
+        self.assertTrue(Path(os.path.join(self.default, "conversations", SID + ".db")).exists())
+        self.assertEqual(Path(os.path.join(self.default, "cache", "conversation_metadata.json")).read_bytes(),
+                         original + b" ")
+
+    def test_cache_mtime_change_aborts_move_even_when_bytes_match(self):
+        module = load_mover()
+        source_cache = Path(self.default, "cache", "conversation_metadata.json")
+        original_write = module.atomic_json
+
+        def touch_source_then_write(path, value):
+            if str(path).startswith(self.other) and str(path).endswith("conversation_metadata.json"):
+                stamp = source_cache.stat()
+                os.utime(source_cache, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000))
+            return original_write(path, value)
+
+        with mock.patch.object(module, "atomic_json", side_effect=touch_source_then_write):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, True)
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
+        self.assertTrue(source_cache.exists())
+
+    def test_interrupt_before_cache_commit_removes_installed_copy(self):
+        module = load_mover()
+        original_write = module.atomic_json
+        calls = 0
+
+        def interrupt_on_cache_write(path, value):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise KeyboardInterrupt
+            return original_write(path, value)
+
+        with mock.patch.object(module, "atomic_json", side_effect=interrupt_on_cache_write):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with self.assertRaises(KeyboardInterrupt):
+                    module.move(SID, "sigint", False, True)
+        self.assertFalse(Path(os.path.join(self.other, "conversations", SID + ".db")).exists())
+        self.assertTrue(Path(os.path.join(self.default, "conversations", SID + ".db")).exists())
+
+    def test_source_delete_failure_keeps_destination_and_reports_leftovers(self):
+        module = load_mover()
+        original_unlink = Path.unlink
+        wal = Path(self.default, "conversations", SID + ".db-wal")
+
+        def fail_on_wal(path, *args, **kwargs):
+            if path == wal:
+                raise OSError("injected source cleanup failure")
+            return original_unlink(path, *args, **kwargs)
+
+        error = io.StringIO()
+        with mock.patch.object(Path, "unlink", fail_on_wal):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(error):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, True)
+        self.assertTrue(Path(self.other, "conversations", SID + ".db").exists())
+        self.assertTrue(wal.exists())
+        self.assertIn(str(wal), error.getvalue())
+
+    def test_cache_rollback_attempts_each_account_and_reports_both(self):
+        module = load_mover()
+        original_write = module.atomic_json
+        restore_calls = []
+
+        def fail_source_restore(root, state):
+            restore_calls.append(root)
+            if root == Path(self.default):
+                raise OSError("source cache restore failed")
+
+        error = io.StringIO()
+        with mock.patch.object(module, "restore_json", side_effect=fail_source_restore):
+            def fail_source_last_cache(path, value):
+                if str(path) == os.path.join(self.default, "cache", "last_conversations.json"):
+                    raise OSError("cache write failed")
+                return original_write(path, value)
+
+            with mock.patch.object(module, "atomic_json", side_effect=fail_source_last_cache):
+                with mock.patch.dict(os.environ, {"HOME": self.home}):
+                    with contextlib.redirect_stderr(error):
+                        with self.assertRaises(SystemExit):
+                            module.move(SID, "sigint", False, True)
+        self.assertEqual(set(restore_calls), {Path(self.default), Path(self.other)})
+        self.assertIn("source cache restore failed", error.getvalue())
+        self.assertIn("destination", error.getvalue().lower())
 
     def test_running_database_refuses_unless_forced(self):
         db = os.path.join(self.default, "conversations", SID + ".db")
@@ -186,20 +425,58 @@ class AgyMoveE2E(unittest.TestCase):
 
     def test_resume_uses_workspace_and_named_account_wrapper(self):
         wrapper = os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy-sigint")
-        with open(wrapper, "w") as fh:
-            fh.write("#!/bin/sh\nprintf 'wrapper=%s\\ncwd=%s\\nargv=%s\\n' yes \"$(pwd)\" \"$*\" > \"$HOME/launch\"\n")
+        self.write_launcher(wrapper)
         os.chmod(wrapper, 0o755)
         result = self.run_cli(SID, "sigint")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy-sigint"), result.stdout)
         self.assertIn("cd " + str(self.workspace), result.stdout)
         self.assertIn("--resume " + SID, result.stdout)
+        self.assert_launch(self.workspace, self.home)
 
     def test_resume_falls_back_to_named_home_when_wrapper_missing(self):
+        os.unlink(os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy-sigint"))
+        self.write_launcher(os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy"))
         result = self.run_cli(SID, "sigint")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("HOME=" + self.other_home, result.stdout)
         self.assertIn("--resume " + SID, result.stdout)
+        self.assert_launch(self.workspace, self.other_home)
+
+    def test_missing_workspace_warns_and_resumes_from_cwd(self):
+        metadata = os.path.join(self.default, "cache", "conversation_metadata.json")
+        data = json.loads(Path(metadata).read_text())
+        data["conversations"][SID]["summary"]["WorkspaceURIs"] = ["file:///gone/workspace"]
+        Path(metadata).write_text(json.dumps(data))
+        wrapper = os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy-sigint")
+        self.write_launcher(wrapper)
+        os.chmod(wrapper, 0o755)
+        result = self.run_cli(SID, "sigint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"workspace /gone/workspace is gone; resuming from {self.workspace.resolve()}", result.stderr)
+        self.assert_launch(self.workspace, self.home)
+
+    def write_launcher(self, path):
+        Path(path).write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "with open(os.path.join(os.environ['HOME'], 'launch'), 'w') as f:\n"
+            "    json.dump({'argv': sys.argv[1:], 'cwd': os.getcwd(), 'HOME': os.environ['HOME']}, f)\n"
+        )
+
+    def assert_launch(self, cwd, home):
+        record = json.loads(Path(home, "launch").read_text())
+        self.assertEqual(record["argv"], ["--resume", SID])
+        self.assertEqual(record["cwd"], str(Path(cwd).resolve()))
+        self.assertEqual(record["HOME"], str(home))
+
+
+def load_mover():
+    loader = importlib.machinery.SourceFileLoader("move_agy_session", SCRIPT)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 if __name__ == "__main__":

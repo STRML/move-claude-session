@@ -51,6 +51,10 @@ def summary(entry):
     return value if isinstance(value, dict) else {}
 
 
+class CacheError(Exception):
+    pass
+
+
 def conversation_entries():
     rows = []
     for account, (root, _) in accounts().items():
@@ -58,8 +62,8 @@ def conversation_entries():
         if not folder.is_dir():
             continue
         try:
-            known = read_json(root / JSON_FILES[0], {"conversations": {}}).get("conversations", {})
-        except OSError:
+            known = read_json(root / JSON_FILES[0], {"conversations": {}}, metadata=True)["conversations"]
+        except CacheError:
             known = {}
         for db in folder.glob("*.db"):
             entry = known.get(db.stem, {})
@@ -73,13 +77,21 @@ def conversation_entries():
     return sorted(rows, key=lambda row: row[3], reverse=True)
 
 
-def read_json(path, fallback):
+def read_json(path, fallback, metadata=False):
     try:
         with open(path, encoding="utf-8") as stream:
             value = json.load(stream)
-        return value if isinstance(value, dict) else fallback
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise CacheError(f"can't read cache {path}: broken symlink")
         return fallback
+    except (OSError, UnicodeError, ValueError) as error:
+        raise CacheError(f"can't read cache {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise CacheError(f"cache {path} must contain a JSON object")
+    if metadata and not isinstance(value.get("conversations"), dict):
+        raise CacheError(f"cache {path} must contain a conversations object")
+    return value
 
 
 def workspace(entry):
@@ -87,13 +99,14 @@ def workspace(entry):
     if not isinstance(uris, list):
         return None
     for uri in uris:
+        if not isinstance(uri, str):
+            continue
         parsed = urlparse(uri)
         if parsed.scheme == "file":
             path = unquote(parsed.path)
             if parsed.netloc:
                 path = f"//{parsed.netloc}{path}"
-            if os.path.isdir(path):
-                return path
+            return path
     return None
 
 
@@ -184,18 +197,41 @@ def check_running(db, force):
         result = subprocess.run(["lsof", "-t", str(db)], capture_output=True, text=True)
     except FileNotFoundError:
         die("can't check whether the conversation is running because lsof is missing; pass --force to move anyway")
+    except OSError as error:
+        die(f"can't check whether the conversation is running because lsof failed: {error}; pass --force to move anyway")
     if result.returncode == 0 and result.stdout.strip():
         die(f"conversation is running (pid {result.stdout.splitlines()[0]}); quit it or pass --force")
+    if result.returncode == 1 and not result.stdout and not result.stderr:
+        return
+    reason = result.stderr.strip() or result.stdout.strip() or f"lsof exited {result.returncode} without a result"
+    die(f"can't determine whether the conversation is running: {reason}; pass --force to move anyway")
 
 
-def json_state(root):
+def cache_snapshot(path):
+    try:
+        data = path.read_bytes()
+        stamp = path.stat().st_mtime_ns
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise CacheError(f"can't read cache {path}: broken symlink")
+        return None
+    except OSError as error:
+        raise CacheError(f"can't read cache {path}: {error}") from error
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeError, ValueError) as error:
+        raise CacheError(f"invalid JSON in cache {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise CacheError(f"cache {path} must contain a JSON object")
+    if path.name == "conversation_metadata.json" and not isinstance(value.get("conversations"), dict):
+        raise CacheError(f"cache {path} must contain a conversations object")
+    return data, stamp, value
+
+
+def cache_states(root):
     state = {}
     for rel in JSON_FILES:
-        path = root / rel
-        try:
-            state[rel] = path.read_bytes()
-        except FileNotFoundError:
-            state[rel] = None
+        state[rel] = cache_snapshot(root / rel)
     return state
 
 
@@ -214,98 +250,140 @@ def atomic_json(path, value):
             os.unlink(tmp)
 
 
+def atomic_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def restore_json(root, state):
     for rel, data in state.items():
         path = root / rel
-        if data is None:
-            if path.parent.is_dir():
-                path.unlink(missing_ok=True)
-            continue
+        original = data[0] if data else None
+        current = None
         try:
-            if path.read_bytes() == data:
-                continue
+            current = path.read_bytes()
         except FileNotFoundError:
             pass
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-        os.replace(tmp, path)
+        if current == original:
+            continue
+        if original is None:
+            path.unlink(missing_ok=True)
+        else:
+            atomic_bytes(path, original)
 
 
 def size_of(path):
-    if path.is_dir():
+    if path.is_dir() and not path.is_symlink():
         return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
     return path.stat().st_size
 
 
-def copy_artifacts(sources, root, session_id, force):
-    source_root = sources[0]
-    while source_root.name not in {"antigravity-cli"} and source_root.parent != source_root:
-        source_root = source_root.parent
-    destinations = [root / path.relative_to(source_root) for path in sources]
-    collisions = [path for path in destinations if path.exists() or path.is_symlink()]
-    if collisions and not force:
-        die("destination collision: " + ", ".join(str(path) for path in collisions))
-    stage = Path(tempfile.mkdtemp(prefix=f".move-agy-session-{session_id}-", dir=root))
-    backup = stage / "backup"
-    staged = stage / "staged"
-    installed = []
-    try:
-        for source, destination in zip(sources, destinations):
-            relative = destination.relative_to(root)
-            target = staged / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if source.is_dir():
-                shutil.copytree(source, target, symlinks=True)
-            else:
-                shutil.copy2(source, target, follow_symlinks=False)
-            if size_of(source) != size_of(target):
-                raise OSError(f"size verification failed for {source}")
-        for destination in destinations:
-            relative = destination.relative_to(root)
-            prior = backup / relative
-            if destination.exists() or destination.is_symlink():
-                prior.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(destination, prior)
-            target = staged / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(target, destination)
-            installed.append(destination)
-        return stage, backup, installed
-    except Exception:
-        for destination in reversed(installed):
-            if destination.is_dir() and not destination.is_symlink():
-                shutil.rmtree(destination)
-            else:
-                destination.unlink(missing_ok=True)
-        if backup.exists():
-            for prior in backup.rglob("*"):
-                if not prior.exists():
-                    continue
-                destination = root / prior.relative_to(backup)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(prior, destination)
-        shutil.rmtree(stage, ignore_errors=True)
-        raise
+def copy_artifacts(sources, source_root, stage):
+    staged = []
+    for source in sources:
+        target = stage / "staged" / source.relative_to(source_root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if source.is_dir() and not source.is_symlink():
+            shutil.copytree(source, target, symlinks=True)
+        else:
+            shutil.copy2(source, target, follow_symlinks=False)
+        if size_of(source) != size_of(target):
+            raise OSError(f"size verification failed for {source}")
+        staged.append((target, source.relative_to(source_root)))
+    return staged
 
 
-def update_json(root, session_id, entry, last_entries, source):
-    metadata_path = root / JSON_FILES[0]
-    metadata = read_json(metadata_path, {"conversations": {}})
-    conversations = metadata.setdefault("conversations", {})
+def install_artifacts(staged, destination, installed):
+    for temporary, relative in staged:
+        path = destination / relative
+        if path.exists() or path.is_symlink():
+            raise OSError(f"destination collision appeared during move: {path}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(temporary, path)
+        installed.append(path)
+
+
+def remove_installed(paths):
+    errors = []
+    for path in reversed(paths):
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as error:
+            errors.append(f"{path}: {error}")
+    return errors
+
+
+def account_cache_values(root, state):
+    metadata = state[JSON_FILES[0]][2] if state[JSON_FILES[0]] else {"conversations": {}}
+    last = state[JSON_FILES[1]][2] if state[JSON_FILES[1]] else {}
+    return metadata, last
+
+
+def write_cache(root, relative, original, value, written):
+    path = root / relative
+    if cache_snapshot(path) != original:
+        raise CacheError(f"cache changed during move: {path}")
+    atomic_json(path, value)
+    written.setdefault(root, set()).add(relative)
+
+
+def update_account_cache(root, state, session_id, entry, last_entries, source, written):
+    metadata, last = account_cache_values(root, state)
+    metadata = dict(metadata)
+    conversations = dict(metadata["conversations"])
     if source:
         conversations.pop(session_id, None)
     else:
         conversations[session_id] = entry
-    atomic_json(metadata_path, metadata)
-    last_path = root / JSON_FILES[1]
-    last = read_json(last_path, {})
+    metadata["conversations"] = conversations
     if source:
         last = {cwd: value for cwd, value in last.items() if value != session_id}
     else:
+        last = dict(last)
         last.update(last_entries)
-    atomic_json(last_path, last)
+    write_cache(root, JSON_FILES[0], state[JSON_FILES[0]], metadata, written)
+    write_cache(root, JSON_FILES[1], state[JSON_FILES[1]], last, written)
+
+
+def destination_collisions(root, session_id, state):
+    collisions = [root / folder / name.format(id=session_id) for folder, name in ARTIFACTS]
+    collisions = [path for path in collisions if path.exists() or path.is_symlink()]
+    metadata, last = account_cache_values(root, state)
+    if session_id in metadata["conversations"]:
+        collisions.append(root / JSON_FILES[0])
+    if session_id in last.values():
+        collisions.append(root / JSON_FILES[1])
+    return collisions
+
+
+def roots_overlap(source, destination):
+    source = source.resolve()
+    destination = destination.resolve()
+    try:
+        common = Path(os.path.commonpath((source, destination)))
+    except ValueError:
+        return False
+    return common == source or common == destination
+
+
+def delete_sources(sources):
+    for path in sources:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
 
 
 def move(session_id, target, dry, force):
@@ -323,17 +401,20 @@ def move(session_id, target, dry, force):
     if target not in available:
         die(f"unknown account: {target} (choose from {', '.join(available)})")
     destination, _ = available[target]
-    if source == destination:
-        die(f"conversation already belongs to {target}")
+    if roots_overlap(source, destination):
+        die("source and destination account roots are the same or overlap")
     check_running(db, force)
     sources = artifact_paths(source, session_id)
-    destinations = [destination / path.relative_to(source) for path in sources]
-    collisions = [path for path in destinations if path.exists() or path.is_symlink()]
-    if collisions and not force:
+    try:
+        source_state = cache_states(source)
+        destination_state = cache_states(destination)
+    except CacheError as error:
+        die(str(error))
+    collisions = destination_collisions(destination, session_id, destination_state)
+    if collisions:
         die("destination collision: " + ", ".join(str(path) for path in collisions))
-    metadata = read_json(source / JSON_FILES[0], {"conversations": {}})
-    entry = metadata.get("conversations", {}).get(session_id, {})
-    last = read_json(source / JSON_FILES[1], {})
+    metadata, last = account_cache_values(source, source_state)
+    entry = metadata["conversations"].get(session_id, {})
     last_entries = {cwd: value for cwd, value in last.items() if value == session_id}
     if dry:
         print(f"would move {session_id} from {source_name} to {target}:")
@@ -341,44 +422,66 @@ def move(session_id, target, dry, force):
             print(f"  {path.relative_to(source)}")
         print("(dry run, nothing changed)")
         return entry
-    source_state, destination_state = json_state(source), json_state(destination)
-    stage = backup = None
+    stage = Path(tempfile.mkdtemp(prefix=f".move-agy-session-{session_id}-", dir=destination))
     installed = []
+    written_caches = {}
     try:
-        stage, backup, installed = copy_artifacts(sources, destination, session_id, force)
-        update_json(destination, session_id, entry, last_entries, False)
-        update_json(source, session_id, entry, last_entries, True)
-        for path in sources:
-            if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path)
-            else:
-                path.unlink(missing_ok=True)
+        staged = copy_artifacts(sources, source, stage)
+        install_artifacts(staged, destination, installed)
+        update_account_cache(destination, destination_state, session_id, entry, last_entries, False, written_caches)
+        update_account_cache(source, source_state, session_id, entry, last_entries, True, written_caches)
+    except BaseException as error:
+        rollback_errors = []
+        rollback_status = []
+        for root, state in ((source, source_state), (destination, destination_state)):
+            written = written_caches.get(root, set())
+            if not written:
+                continue
+            try:
+                restore_json(root, {rel: state[rel] for rel in written})
+                role = "source" if root == source else "destination"
+                rollback_status.append(f"{role} cache restored for {root}")
+            except BaseException as restore_error:
+                role = "source" if root == source else "destination"
+                rollback_status.append(f"{role} cache restore failed for {root}: {restore_error}")
+        rollback_errors.extend(remove_installed(installed))
         shutil.rmtree(stage, ignore_errors=True)
-    except Exception as error:
-        try:
-            restore_json(source, source_state)
-            restore_json(destination, destination_state)
-        finally:
-            if stage:
-                for path in reversed(installed):
-                    if path.is_dir() and not path.is_symlink():
-                        shutil.rmtree(path, ignore_errors=True)
-                    else:
-                        path.unlink(missing_ok=True)
-                if backup and backup.exists():
-                    for prior in backup.rglob("*"):
-                        if prior.exists() or prior.is_symlink():
-                            path = destination / prior.relative_to(backup)
-                            path.parent.mkdir(parents=True, exist_ok=True)
-                            os.replace(prior, path)
-                shutil.rmtree(stage, ignore_errors=True)
+        if rollback_status:
+            print("cache rollback: " + "; ".join(rollback_status), file=sys.stderr)
+        if rollback_errors:
+            print("rollback issues: " + "; ".join(rollback_errors), file=sys.stderr)
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            raise
         die(f"move failed: {error}")
+    shutil.rmtree(stage, ignore_errors=True)
+    delete_errors = []
+    delete_interrupt = None
+    for path in sources:
+        try:
+            delete_sources([path])
+        except BaseException as error:
+            delete_errors.append(f"{path}: {error}")
+            if not isinstance(error, OSError):
+                delete_interrupt = error
+                break
+    if delete_errors:
+        leftovers = [str(path) for path in sources if path.exists() or path.is_symlink()]
+        print("move committed, but source cleanup failed; leftovers: " + ", ".join(leftovers or delete_errors),
+              file=sys.stderr)
+        if delete_interrupt:
+            raise delete_interrupt
+        raise SystemExit(1)
     print(f"moved {session_id} from {source_name} to {target}")
     return entry
 
 
 def resume(target, session_id, entry):
-    cwd = workspace(entry) or os.getcwd()
+    cwd = os.getcwd()
+    recorded_workspace = workspace(entry)
+    if recorded_workspace and os.path.isdir(recorded_workspace):
+        cwd = recorded_workspace
+    elif recorded_workspace:
+        print(f"workspace {recorded_workspace} is gone; resuming from {cwd}", file=sys.stderr)
     wrapper = shutil.which(f"agy-{target}") if target != "default" else None
     if wrapper:
         command = [wrapper, "--resume", session_id]
@@ -393,8 +496,6 @@ def resume(target, session_id, entry):
     if target != "default" and not wrapper:
         printable = f"env HOME={accounts()[target][1]} {printable}"
     print(f"resume: cd {cwd} && {printable}")
-    if os.environ.get("AGY_TEST_NO_EXEC"):
-        return 0
     try:
         return subprocess.call(command, cwd=cwd, env=env)
     except OSError as error:
