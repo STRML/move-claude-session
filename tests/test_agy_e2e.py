@@ -405,7 +405,81 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertTrue(injected)
         self.assertEqual(source.read_bytes(), b"new source connection")
         self.assertTrue(destination.exists())
+        self.assertEqual(Path(self.other, "conversations", SID + ".db-wal").read_bytes(), b"wal")
+        self.assertEqual(Path(self.other, "conversations", SID + ".db-shm").read_bytes(), b"shm")
         self.assertIn(str(source), error.getvalue())
+
+    def test_failed_cache_replace_does_not_undo_another_writers_matching_entry(self):
+        module = load_mover()
+        destination = Path(self.other, "cache/conversation_metadata.json")
+        original_replace = module.os.replace
+        source_metadata = Path(self.default, "cache/conversation_metadata.json")
+        competing_entry = json.loads(source_metadata.read_text())["conversations"][SID]
+        failed = False
+        error = io.StringIO()
+
+        def add_competing_entry_then_fail(source, target):
+            nonlocal failed
+            target_path = Path(target)
+            if target_path.name == destination.name and not failed:
+                self.assertEqual(target_path.parent.parent.name, Path(self.other).name)
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                current = json.loads(target_path.read_text()) if target_path.exists() else {"conversations": {}}
+                current["conversations"][SID] = competing_entry
+                target_path.write_text(json.dumps(current))
+                failed = True
+                raise OSError("injected cache replace failure")
+            return original_replace(source, target)
+
+        with mock.patch.object(module.os, "replace", side_effect=add_competing_entry_then_fail):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(error), self.assertRaises(SystemExit):
+                    module.move(SID, "sigint", False, True)
+        self.assertTrue(failed, error.getvalue())
+        self.assertEqual(json.loads(destination.read_text())["conversations"][SID], competing_entry)
+        self.assertTrue(Path(self.default, "conversations", SID + ".db").exists())
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
+
+    def test_missing_source_database_after_artifact_scan_refuses_without_moving(self):
+        module = load_mover()
+        before = self.snapshot()
+        original_scan = module.artifact_paths
+        source_db = Path(self.default, "conversations", SID + ".db")
+
+        def remove_database_before_scan(root, session_id):
+            source_db.unlink()
+            return original_scan(root, session_id)
+
+        with mock.patch.object(module, "artifact_paths", side_effect=remove_database_before_scan):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    module.move(SID, "sigint", False, True)
+        self.assertFalse(source_db.exists())
+        self.assertEqual(self.snapshot(), sorted(row for row in before if row[0] != os.path.relpath(source_db, self.home)))
+        self.assertFalse(Path(self.other, "conversations", SID + ".db-wal").exists())
+        self.assertFalse(Path(self.other, "annotations", SID + ".pbtxt").exists())
+
+    def test_missing_destination_artifact_directories_are_created(self):
+        shutil.rmtree(Path(self.other, "annotations"))
+        shutil.rmtree(Path(self.other, "brain"))
+        result = self.run_cli(SID, "sigint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(self.other, "annotations", SID + ".pbtxt").read_bytes(), b"annotation")
+        self.assertEqual(Path(self.other, "brain", SID, "note").read_bytes(), b"brain")
+
+    def test_symlink_artifact_refuses_before_moving_anything(self):
+        Path(self.default, "outside.pbtxt").write_bytes(b"external annotation")
+        source_link = Path(self.default, "annotations", SID + ".pbtxt")
+        source_link.unlink()
+        source_link.symlink_to("../outside.pbtxt")
+        before = self.snapshot()
+        result = self.run_cli(SID, "sigint")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot move symlink artifact", result.stderr)
+        self.assertIn(str(source_link), result.stderr)
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(source_link.is_symlink())
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
 
     def test_exdev_refuses_without_changing_source_or_caches(self):
         module = load_mover()

@@ -302,6 +302,7 @@ def move_file_artifacts(sources, destination, journal):
         target = destination / source.relative_to(source.parents[1])
         record = {"source": source, "target": target, "identity": identity(source), "removed": False}
         journal.append(record)
+        os.makedirs(target.parent, exist_ok=True)
         os.link(source, target, follow_symlinks=False)
 
 
@@ -313,6 +314,7 @@ def move_brain_directory(sources, destination, journal):
         record = {"source": source, "target": target, "identity": identity(source), "directory": True,
                   "placeholder": None, "removed": False}
         journal.append(record)
+        os.makedirs(target.parent, exist_ok=True)
         os.mkdir(target)
         record["placeholder"] = identity(target)
         os.rename(source, target)
@@ -335,27 +337,30 @@ def unlink_file_artifacts(sources, journal):
 
 def rollback_artifacts(journal):
     errors = []
-    for record in reversed(journal):
+    restored = set()
+    blocked = set()
+    order = {source: index for index, source in enumerate(ordered_artifacts(
+        [record["source"] for record in journal]))}
+    for record in sorted(journal, key=lambda item: order[item["source"]]):
         source, target = record["source"], record["target"]
         try:
             if not (target.exists() or target.is_symlink()):
                 continue
             target_identity = identity(target)
+            if target_identity != record["identity"]:
+                errors.append(f"artifact changed before rollback: {target}")
+                blocked.add(id(record))
+                continue
             if record.get("directory") and record.get("placeholder") == target_identity:
                 if source.exists() and identity(source) == record["identity"] and not any(target.iterdir()):
                     target.rmdir()
                     continue
-            if target_identity != record["identity"]:
-                errors.append(f"artifact changed before rollback: {target}")
-                continue
             if source.exists() or source.is_symlink():
                 if identity(source) != record["identity"]:
                     errors.append(f"source name reappeared; kept destination artifact: {source}")
+                    blocked.add(id(record))
                     continue
-                if record.get("directory"):
-                    target.rmdir()
-                else:
-                    target.unlink()
+                restored.add(id(record))
                 continue
             if record.get("directory"):
                 os.mkdir(source)
@@ -368,6 +373,27 @@ def rollback_artifacts(journal):
                     raise
             else:
                 os.link(target, source, follow_symlinks=False)
+                restored.add(id(record))
+        except OSError as error:
+            errors.append(f"{source}: {error}")
+            blocked.add(id(record))
+    blocked_database_groups = set()
+    for record in journal:
+        source = record["source"]
+        if source.parent.name == "conversations" and source.name.endswith((".db", "-wal", "-shm")):
+            group = source.name.split(".db", 1)[0] + ".db"
+            if id(record) in blocked:
+                blocked_database_groups.add(group)
+    for record in sorted(journal, key=lambda item: order[item["source"]]):
+        source, target = record["source"], record["target"]
+        if record.get("directory") or id(record) not in restored:
+            continue
+        if source.parent.name == "conversations" and source.name.endswith((".db", "-wal", "-shm")):
+            group = source.name.split(".db", 1)[0] + ".db"
+            if group in blocked_database_groups:
+                continue
+        try:
+            if (target.exists() or target.is_symlink()) and identity(target) == record["identity"]:
                 target.unlink()
         except OSError as error:
             errors.append(f"{source}: {error}")
@@ -385,6 +411,7 @@ def source_cache_snapshot(root, session_id):
 def record_cache_intent(cache_journal, path, before, after, action):
     record = {"path": path, "before": before, "after": after, "action": action, "status": "pending"}
     cache_journal.append(record)
+    return record
 
 
 def write_destination_metadata(root, session_id, entry, cache_journal):
@@ -395,8 +422,12 @@ def write_destination_metadata(root, session_id, entry, cache_journal):
         raise CacheError(f"conversation {session_id} appeared in {root} during the move")
     conversations[session_id] = entry
     updated = dict(current, conversations=conversations)
-    record_cache_intent(cache_journal, path, None, entry, "destination metadata")
-    atomic_json(path, updated)
+    record = record_cache_intent(cache_journal, path, None, entry, "destination metadata")
+    try:
+        atomic_json(path, updated)
+    except Exception:
+        cache_journal.remove(record)
+        raise
     cache_journal[-1]["status"] = "done"
 
 
@@ -408,8 +439,12 @@ def write_destination_last(root, session_id, last_entries, cache_journal):
     updated.update(last_entries)
     if updated == current:
         return
-    record_cache_intent(cache_journal, path, previous, last_entries, "destination last")
-    atomic_json(path, updated)
+    record = record_cache_intent(cache_journal, path, previous, last_entries, "destination last")
+    try:
+        atomic_json(path, updated)
+    except Exception:
+        cache_journal.remove(record)
+        raise
     cache_journal[-1]["status"] = "done"
 
 
@@ -423,8 +458,12 @@ def write_source_metadata(root, session_id, expected, cache_journal):
     updated = dict(current, conversations=conversations)
     if updated == current:
         return
-    record_cache_intent(cache_journal, path, None, None, "source metadata")
-    atomic_json(path, updated)
+    record = record_cache_intent(cache_journal, path, None, None, "source metadata")
+    try:
+        atomic_json(path, updated)
+    except Exception:
+        cache_journal.remove(record)
+        raise
     cache_journal[-1]["status"] = "done"
 
 
@@ -438,8 +477,12 @@ def write_source_last(root, session_id, last_entries, cache_journal):
     updated = {cwd: value for cwd, value in current.items() if cwd not in removals}
     if updated == current:
         return
-    record_cache_intent(cache_journal, path, removals, None, "source last")
-    atomic_json(path, updated)
+    record = record_cache_intent(cache_journal, path, removals, None, "source last")
+    try:
+        atomic_json(path, updated)
+    except Exception:
+        cache_journal.remove(record)
+        raise
     cache_journal[-1]["status"] = "done"
 
 
@@ -519,6 +562,11 @@ def move(session_id, target, dry, force):
               "a write that lands mid-move can be lost", file=sys.stderr)
     check_accounts_busy(source_name, source, target, destination, force)
     sources = ordered_artifacts(artifact_paths(source, session_id))
+    if db not in sources:
+        die(f"source database disappeared before artifact scan: {db}")
+    symlinks = [path for path in sources if os.path.islink(path)]
+    if symlinks:
+        die("cannot move symlink artifact: " + ", ".join(map(str, symlinks)))
     try:
         entry, expected_source_entry, last_entries = source_cache_snapshot(source, session_id)
         destination_metadata = cache_value(destination / JSON_FILES[0])
