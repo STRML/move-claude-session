@@ -1,0 +1,736 @@
+#!/usr/bin/env python3
+"""move-agy-session - move an Antigravity conversation between local accounts.
+
+Usage: move-agy-session [<conversation-id> <account>] [-n|--dry-run] [--force] [--resume]
+       move-agy-session --list
+
+The picker opens the moved conversation in agy. With <id> <account> it prints the
+resume command; add --resume to open it there too.
+
+Accounts are HOME profiles. The default account uses ~/.gemini/antigravity-cli;
+named accounts use ~/.agy-<name>/.gemini/antigravity-cli.
+"""
+
+import curses
+import json
+import os
+import shlex
+import signal
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+DEFAULT_ROOT = (".gemini", "antigravity-cli")
+ARTIFACTS = (
+    ("conversations", "{id}.db"), ("conversations", "{id}.db-wal"),
+    ("conversations", "{id}.db-shm"), ("annotations", "{id}.pbtxt"),
+    ("implicit", "{id}.pb"), ("presence", "{id}.lock"),
+    ("brain", "{id}"),
+)
+JSON_FILES = ("cache/conversation_metadata.json", "cache/last_conversations.json")
+DEFAULT_PROFILE_WARNING = "ignoring ~/.agy-default: 'default' is the ~/.gemini account"
+default_profile_warned = False
+
+
+def die(message):
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def accounts():
+    global default_profile_warned
+    home = Path.home()
+    found = {}
+    default = home.joinpath(*DEFAULT_ROOT)
+    if default.is_dir():
+        found["default"] = (default, home)
+    for path in sorted(home.glob(".agy-*")):
+        if path.name == ".agy-default":
+            if not default_profile_warned:
+                print(DEFAULT_PROFILE_WARNING, file=sys.stderr)
+                default_profile_warned = True
+            continue
+        root = path.joinpath(*DEFAULT_ROOT)
+        if path.is_dir() and root.is_dir():
+            found[path.name[5:]] = (root, path)
+    return found
+
+
+def summary(entry):
+    value = entry.get("summary") if isinstance(entry, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+class CacheError(Exception):
+    pass
+
+
+def conversation_entries():
+    rows = []
+    for account, (root, _) in accounts().items():
+        folder = root / "conversations"
+        if not folder.is_dir():
+            continue
+        try:
+            known = read_json(root / JSON_FILES[0], {"conversations": {}}, metadata=True)["conversations"]
+        except CacheError:
+            known = {}
+        for db in folder.glob("*.db"):
+            entry = known.get(db.stem, {})
+            if isinstance(entry, dict) and entry.get("is_internal"):
+                continue
+            try:
+                stamp = db.stat().st_mtime
+            except OSError:
+                continue
+            rows.append((account, db.stem, db, stamp, entry))
+    return sorted(rows, key=lambda row: row[3], reverse=True)
+
+
+def read_json(path, fallback, metadata=False):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            value = json.load(stream)
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise CacheError(f"can't read cache {path}: broken symlink")
+        return fallback
+    except (OSError, UnicodeError, ValueError) as error:
+        raise CacheError(f"can't read cache {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise CacheError(f"cache {path} must contain a JSON object")
+    if metadata and not isinstance(value.get("conversations"), dict):
+        raise CacheError(f"cache {path} must contain a conversations object")
+    return value
+
+
+def workspace(entry):
+    uris = summary(entry).get("WorkspaceURIs", [])
+    if not isinstance(uris, list):
+        return None
+    for uri in uris:
+        if not isinstance(uri, str):
+            continue
+        try:
+            parsed = urlparse(uri)
+        except ValueError:
+            continue
+        if parsed.scheme == "file":
+            path = unquote(parsed.path)
+            if parsed.netloc:
+                path = f"//{parsed.netloc}{path}"
+            return path
+    return None
+
+
+def picker(header, rows):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        die("the picker needs a terminal; pass <conversation-id> <account> instead")
+
+    def run(screen):
+        curses.curs_set(0)
+        query = ""
+        current = 0
+        while True:
+            words = query.casefold().split()
+            shown = [i for i, row in enumerate(rows)
+                     if all(word in row[0].casefold() for word in words)]
+            current = min(current, max(0, len(shown) - 1))
+            screen.erase()
+            height, width = screen.getmaxyx()
+            screen.addnstr(0, 0, header, max(1, width - 1))
+            screen.addnstr(1, 0, f"> {query}  {len(shown)}/{len(rows)}", max(1, width - 1))
+            body = max(1, height - 4)
+            section = None
+            lines = []
+            for index in shown:
+                title, group = rows[index]
+                if group != section:
+                    section = group
+                    lines.append(("section", section, None))
+                lines.append(("row", title, index))
+            selected_line = next((i for i, line in enumerate(lines)
+                                  if line[0] == "row" and line[2] == shown[current]), 0) if shown else 0
+            top = max(0, selected_line - body + 1)
+            for y, (kind, text, index) in enumerate(lines[top:top + body], start=3):
+                label = f"── {text} " if kind == "section" else text
+                attr = curses.A_REVERSE if kind == "row" and shown and index == shown[current] else 0
+                screen.addnstr(y, 0, label, max(1, width - 1), attr)
+            screen.addnstr(height - 1, 0, "↑↓ move · enter pick · esc cancel · type to filter",
+                           max(1, width - 1))
+            screen.refresh()
+            key = screen.get_wch()
+            if key in ("\n", "\r", curses.KEY_ENTER):
+                return shown[current] if shown else None
+            if key in ("\x1b", "\x03"):
+                return None
+            if key == curses.KEY_UP:
+                current = max(0, current - 1)
+            elif key == curses.KEY_DOWN:
+                current = min(len(shown) - 1, current + 1)
+            elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                query = query[:-1]
+                current = 0
+            elif isinstance(key, str) and key.isprintable():
+                query += key
+                current = 0
+
+    try:
+        return curses.wrapper(run)
+    except KeyboardInterrupt:
+        return None
+
+
+def list_rows():
+    entries = conversation_entries()
+    cwd = os.path.realpath(os.getcwd())
+    grouped = {"in this folder": [], "all conversations": []}
+    used = set()
+    for account, session_id, _, _, entry in entries:
+        folder = workspace(entry)
+        group = "in this folder" if folder and os.path.realpath(folder) == cwd else "all conversations"
+        info = summary(entry)
+        label = info.get("Title") or " ".join(str(info.get("Preview") or "").split())[:60] or session_id
+        if session_id in used:
+            continue
+        used.add(session_id)
+        grouped[group].append((f"{session_id}  {group}  {account}  {label}", group))
+    return grouped["in this folder"] + grouped["all conversations"]
+
+
+def artifact_paths(root, session_id):
+    paths = [root / folder / name.format(id=session_id) for folder, name in ARTIFACTS]
+    return [path for path in paths if path.exists() or path.is_symlink()]
+
+
+def check_accounts_busy(source_name, source, target, destination, force):
+    if force:
+        return
+    directories = ((source_name, source / "conversations"), (source_name, source / "cache"),
+                   (target, destination / "conversations"), (target, destination / "cache"))
+    for account, directory in directories:
+        try:
+            result = subprocess.run(["lsof", "-w", "-Fpc", "+d", str(directory)],
+                                    capture_output=True, text=True)
+        except FileNotFoundError:
+            die("can't check whether agy is running because lsof is missing; pass --force to move anyway")
+        except OSError as error:
+            die(f"can't check whether agy is running because lsof failed: {error}; pass --force to move anyway")
+        processes = lsof_processes(result.stdout)
+        pids = [pid for pid in processes if pid != str(os.getpid())]
+        if pids:
+            busy = [f"{pid} ({processes[pid]})" for pid in pids[:3]]
+            die(f"agy may be running in account {account} ({', '.join(busy)}); quit agy in both accounts or pass --force")
+        if result.returncode in (0, 1) and not result.stderr.strip():
+            continue
+        reason = result.stderr.strip() or f"lsof exited {result.returncode} without a result"
+        die(f"can't determine whether agy is running in account {account}: {reason}; pass --force to move anyway")
+
+
+def lsof_processes(output):
+    """pid -> command from lsof -F output; f (file) and other field lines are skipped."""
+    processes = {}
+    current = None
+    for line in output.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            current = line[1:]
+            processes[current] = "unknown command"
+        elif line.startswith("c") and current:
+            processes[current] = line[1:] or "unknown command"
+    return processes
+
+
+def cache_snapshot(path):
+    return read_json(path, None, metadata=path.name == "conversation_metadata.json")
+
+
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def atomic_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(json_bytes(value))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def empty_cache(path):
+    return {"conversations": {}} if path.name == "conversation_metadata.json" else {}
+
+
+def cache_value(path):
+    value = cache_snapshot(path)
+    return empty_cache(path) if value is None else value
+
+
+def destination_collisions(root, session_id, metadata, last):
+    collisions = [root / folder / name.format(id=session_id) for folder, name in ARTIFACTS]
+    collisions = [path for path in collisions if path.exists() or path.is_symlink()]
+    if session_id in metadata["conversations"]:
+        collisions.append(root / JSON_FILES[0])
+    if session_id in last.values():
+        collisions.append(root / JSON_FILES[1])
+    return collisions
+
+
+def identity(path):
+    stat = path.lstat()
+    return stat.st_dev, stat.st_ino
+
+
+def ordered_artifacts(paths):
+    priority = {"-shm": 0, "-wal": 1, ".db": 2}
+    return sorted(paths, key=lambda path: (0, next((rank for suffix, rank in priority.items()
+                                                    if path.name.endswith(suffix)), 3))
+                  if path.parent.name == "conversations" else (1, 0))
+
+
+def rollback_artifacts_in_order(paths):
+    priority = {".db": 0, "-wal": 1, "-shm": 2}
+    return sorted(paths, key=lambda path: (0, next((rank for suffix, rank in priority.items()
+                                                    if path.name.endswith(suffix)), 3))
+                  if path.parent.name == "conversations" else (1, 0))
+
+
+def defer_interrupts(step):
+    pending = []
+    previous = {}
+
+    def defer(signum, frame):
+        pending.append(signum)
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        previous[signum] = signal.signal(signum, defer)
+    try:
+        result = step()
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    if signal.SIGINT in pending:
+        raise KeyboardInterrupt
+    if pending:
+        raise SystemExit(128 + pending[0])
+    return result
+
+
+def move_file_artifacts(sources, destination, journal):
+    for source in sources:
+        if source.is_dir() and not source.is_symlink():
+            continue
+        target = destination / source.relative_to(source.parents[1])
+        record = {"source": source, "target": target, "identity": identity(source), "removed": False}
+        os.makedirs(target.parent, exist_ok=True)
+
+        def link_and_record():
+            os.link(source, target, follow_symlinks=False)
+            journal.append(record)
+        defer_interrupts(link_and_record)
+
+
+def move_brain_directory(sources, destination, journal):
+    for source in sources:
+        if source.parent.name != "brain" or not source.is_dir() or source.is_symlink():
+            continue
+        target = destination / source.relative_to(source.parents[1])
+        record = {"source": source, "target": target, "identity": identity(source), "directory": True,
+                  "placeholder": None, "removed": False}
+        journal.append(record)
+        os.makedirs(target.parent, exist_ok=True)
+        os.mkdir(target)
+        record["placeholder"] = identity(target)
+        os.rename(source, target)
+
+
+def unlink_file_artifacts(sources, journal):
+    order = {".db": 0, "-wal": 1, "-shm": 2}
+    directories = {record["source"] for record in journal if record.get("directory")}
+    files = [source for source in sources if source not in directories]
+    files.sort(key=lambda path: (0, next((rank for suffix, rank in order.items()
+                                          if path.name.endswith(suffix)), 3))
+               if path.parent.name == "conversations" else (1, 0))
+    for source in files:
+        record = next(record for record in journal if record["source"] == source)
+
+        def unlink_and_record():
+            os.unlink(source)
+            record["removed"] = True
+
+        defer_interrupts(unlink_and_record)
+
+
+def withdraw_restored_group(journal, restored, group):
+    """Take back the sidecars already relinked to the source when their database cannot follow."""
+    errors = []
+    for record in journal:
+        source = record["source"]
+        if id(record) not in restored or source.parent.name != "conversations":
+            continue
+        if source.name.split(".db", 1)[0] + ".db" != group:
+            continue
+        try:
+            if identity(source) == record["identity"]:
+                os.unlink(source)
+            restored.discard(id(record))
+        except OSError as error:
+            errors.append(f"{source}: {error}")
+    return errors
+
+
+def rollback_artifacts(journal):
+    errors = []
+    restored = set()
+    blocked = set()
+    sources = [record["source"] for record in journal]
+    link_order = {source: index for index, source in enumerate(ordered_artifacts(sources))}
+    order = {source: index for index, source in enumerate(rollback_artifacts_in_order(sources))}
+    blocked_database_groups = set()
+    for record in journal:
+        source = record["source"]
+        if (source.parent.name == "conversations" and source.name.endswith(".db")
+                and (source.exists() or source.is_symlink()) and identity(source) != record["identity"]):
+            blocked_database_groups.add(source.name)
+            errors.append(f"source name reappeared; kept destination artifact: {source}")
+    for record in sorted(journal, key=lambda item: link_order[item["source"]]):
+        source, target = record["source"], record["target"]
+        group = source.name.split(".db", 1)[0] + ".db"
+        if (source.parent.name == "conversations" and source.name.endswith((".db", ".db-wal", ".db-shm"))
+                and group in blocked_database_groups):
+            continue
+        try:
+            if not (target.exists() or target.is_symlink()):
+                continue
+            target_identity = identity(target)
+            if record.get("directory") and record.get("placeholder") == target_identity:
+                if source.exists() and identity(source) == record["identity"] and not any(target.iterdir()):
+                    target.rmdir()
+                    continue
+            if target_identity != record["identity"]:
+                errors.append(f"artifact changed before rollback: {target}")
+                blocked.add(id(record))
+                continue
+            if source.exists() or source.is_symlink():
+                if identity(source) != record["identity"]:
+                    errors.append(f"source name reappeared; kept destination artifact: {source}")
+                    blocked.add(id(record))
+                    continue
+                restored.add(id(record))
+                continue
+            if record.get("directory"):
+                os.mkdir(source)
+                claim = identity(source)
+                try:
+                    os.rename(target, source)
+                except BaseException:
+                    if identity(source) == claim and not any(source.iterdir()):
+                        source.rmdir()
+                    raise
+            else:
+                os.link(target, source, follow_symlinks=False)
+                restored.add(id(record))
+        except OSError as error:
+            errors.append(f"{source}: {error}")
+            blocked.add(id(record))
+            if source.parent.name == "conversations" and source.name.endswith((".db", "-wal", "-shm")):
+                group = source.name.split(".db", 1)[0] + ".db"
+                blocked_database_groups.add(group)
+                errors.extend(withdraw_restored_group(journal, restored, group))
+    for record in journal:
+        source = record["source"]
+        if source.parent.name == "conversations" and source.name.endswith((".db", "-wal", "-shm")):
+            group = source.name.split(".db", 1)[0] + ".db"
+            if id(record) in blocked:
+                blocked_database_groups.add(group)
+    for record in sorted(journal, key=lambda item: order[item["source"]]):
+        source, target = record["source"], record["target"]
+        if record.get("directory") or id(record) not in restored:
+            continue
+        if source.parent.name == "conversations" and source.name.endswith((".db", "-wal", "-shm")):
+            group = source.name.split(".db", 1)[0] + ".db"
+            if group in blocked_database_groups:
+                continue
+        try:
+            if (target.exists() or target.is_symlink()) and identity(target) == record["identity"]:
+                os.unlink(target)
+        except OSError as error:
+            errors.append(f"{source}: {error}")
+            blocked.add(id(record))
+            if source.parent.name == "conversations" and source.name.endswith((".db", "-wal", "-shm")):
+                blocked_database_groups.add(source.name.split(".db", 1)[0] + ".db")
+    return errors
+
+
+def source_cache_snapshot(root, session_id):
+    metadata = cache_value(root / JSON_FILES[0])
+    last = cache_value(root / JSON_FILES[1])
+    conversations = metadata["conversations"]
+    return conversations.get(session_id, {}), (session_id in conversations, conversations.get(session_id)), \
+        {cwd: value for cwd, value in last.items() if value == session_id}
+
+
+def write_destination_metadata(root, session_id, entry, cache_journal):
+    path = root / JSON_FILES[0]
+    current = cache_value(path)
+    conversations = dict(current["conversations"])
+    if session_id in conversations:
+        raise CacheError(f"conversation {session_id} appeared in {root} during the move")
+    conversations[session_id] = entry
+    updated = dict(current, conversations=conversations)
+    record = {"path": path, "before": None, "after": entry, "action": "destination metadata"}
+    defer_interrupts(lambda: (atomic_json(path, updated), cache_journal.append(record)))
+
+
+def write_destination_last(root, session_id, last_entries, cache_journal):
+    path = root / JSON_FILES[1]
+    current = cache_value(path)
+    previous = {cwd: (cwd in current, current.get(cwd)) for cwd in last_entries}
+    updated = dict(current)
+    updated.update(last_entries)
+    if updated == current:
+        return
+    record = {"path": path, "before": previous, "after": last_entries, "action": "destination last"}
+    defer_interrupts(lambda: (atomic_json(path, updated), cache_journal.append(record)))
+
+
+def write_source_metadata(root, session_id, expected, cache_journal):
+    path = root / JSON_FILES[0]
+    current = cache_value(path)
+    conversations = dict(current["conversations"])
+    if (session_id in conversations, conversations.get(session_id)) != expected:
+        raise CacheError(f"conversation {session_id} changed in {root} during the move")
+    conversations.pop(session_id, None)
+    updated = dict(current, conversations=conversations)
+    if updated == current:
+        return
+    record = {"path": path, "before": None, "after": None, "action": "source metadata"}
+    defer_interrupts(lambda: (atomic_json(path, updated), cache_journal.append(record)))
+
+
+def write_source_last(root, session_id, last_entries, cache_journal):
+    path = root / JSON_FILES[1]
+    current = cache_value(path)
+    unexpected = {cwd for cwd, value in current.items() if value == session_id} - set(last_entries)
+    if unexpected:
+        raise CacheError(f"recent conversation {session_id} appeared in {root}: {', '.join(sorted(unexpected))}")
+    removals = {cwd: value for cwd, value in last_entries.items() if current.get(cwd) == session_id}
+    updated = {cwd: value for cwd, value in current.items() if cwd not in removals}
+    if updated == current:
+        return
+    record = {"path": path, "before": removals, "after": None, "action": "source last"}
+    defer_interrupts(lambda: (atomic_json(path, updated), cache_journal.append(record)))
+
+
+def rollback_cache_record(record, session_id, entry):
+    path = record["path"]
+    current = cache_value(path)
+    updated = dict(current)
+    if record["action"] == "destination metadata":
+        conversations = dict(current["conversations"])
+        if conversations.get(session_id) == entry:
+            conversations.pop(session_id)
+        updated["conversations"] = conversations
+    elif record["action"] == "destination last":
+        for cwd, (had_value, old_value) in record["before"].items():
+            if current.get(cwd) != session_id:
+                continue
+            if had_value:
+                updated[cwd] = old_value
+            else:
+                updated.pop(cwd, None)
+    elif record["action"] == "source metadata":
+        conversations = dict(current["conversations"])
+        if session_id not in conversations:
+            conversations[session_id] = entry
+        updated["conversations"] = conversations
+    else:
+        for cwd, value in record["before"].items():
+            if cwd not in current:
+                updated[cwd] = value
+    if updated != current:
+        atomic_json(path, updated)
+
+
+def rollback_caches(cache_journal, session_id, entry):
+    errors = []
+    for record in reversed(cache_journal):
+        try:
+            rollback_cache_record(record, session_id, entry)
+        except BaseException as error:
+            errors.append(f"{record['path']}: {error}")
+    return errors
+
+
+def source_database_leftovers(source, session_id):
+    return sorted((source / "conversations").glob(f"{session_id}.db*"))
+
+
+def roots_overlap(source, destination):
+    source = source.resolve()
+    destination = destination.resolve()
+    try:
+        common = Path(os.path.commonpath((source, destination)))
+    except ValueError:
+        return False
+    return common == source or common == destination
+
+
+def move(session_id, target, dry, force):
+    found = [(name, root, db) for name, (root, _) in accounts().items()
+             for db in (root / "conversations" / f"{session_id}.db",) if db.is_file()]
+    origins = [row for row in found if row[0] != target]
+    if len(origins) == 1:
+        found = origins
+    if not found:
+        die(f"unknown conversation id: {session_id}")
+    if len(found) != 1:
+        die(f"conversation {session_id} exists in multiple accounts")
+    source_name, source, db = found[0]
+    available = accounts()
+    if target not in available:
+        die(f"unknown account: {target} (choose from {', '.join(available)})")
+    destination, _ = available[target]
+    if roots_overlap(source, destination):
+        die("source and destination account roots are the same or overlap")
+    if force:
+        print(f"--force: agy may be writing to {source_name} or {target} while this moves; "
+              "a write that lands mid-move can be lost", file=sys.stderr)
+    check_accounts_busy(source_name, source, target, destination, force)
+    sources = ordered_artifacts(artifact_paths(source, session_id))
+    if db not in sources:
+        die(f"source database disappeared before artifact scan: {db}")
+    symlinks = [path for path in sources if os.path.islink(path)]
+    if symlinks:
+        die("cannot move symlink artifact: " + ", ".join(map(str, symlinks)))
+    try:
+        entry, expected_source_entry, last_entries = source_cache_snapshot(source, session_id)
+        destination_metadata = cache_value(destination / JSON_FILES[0])
+        destination_last = cache_value(destination / JSON_FILES[1])
+    except CacheError as error:
+        die(str(error))
+    collisions = destination_collisions(destination, session_id, destination_metadata, destination_last)
+    if collisions:
+        die("destination collision: " + ", ".join(str(path) for path in collisions))
+    if dry:
+        print(f"would move {session_id} from {source_name} to {target}:")
+        for path in sources:
+            print(f"  {path.relative_to(source)}")
+        print("(dry run, nothing changed)")
+        return entry
+    artifact_journal = []
+    cache_journal = []
+    try:
+        move_file_artifacts(sources, destination, artifact_journal)
+        move_brain_directory(sources, destination, artifact_journal)
+        unlink_file_artifacts(sources, artifact_journal)
+        write_destination_metadata(destination, session_id, entry, cache_journal)
+        write_destination_last(destination, session_id, last_entries, cache_journal)
+        write_source_metadata(source, session_id, expected_source_entry, cache_journal)
+        write_source_last(source, session_id, last_entries, cache_journal)
+    except BaseException as error:
+        rollback_errors = rollback_caches(cache_journal, session_id, entry)
+        rollback_errors.extend(rollback_artifacts(artifact_journal))
+        if rollback_errors:
+            print("rollback issues: " + "; ".join(rollback_errors), file=sys.stderr)
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            raise
+        die(f"move failed: {error}")
+    leftovers = source_database_leftovers(source, session_id)
+    if leftovers:
+        print("source conversation files recreated after move: " + ", ".join(map(str, leftovers)),
+              file=sys.stderr)
+    print(f"moved {session_id} from {source_name} to {target}")
+    return entry
+
+
+def resume(target, session_id, entry, launch):
+    cwd = os.getcwd()
+    recorded_workspace = workspace(entry)
+    if recorded_workspace and os.path.isdir(recorded_workspace):
+        cwd = recorded_workspace
+    elif recorded_workspace:
+        print(f"workspace {recorded_workspace} is gone; resuming from {cwd}", file=sys.stderr)
+    wrapper = shutil.which(f"agy-{target}") if target != "default" else None
+    if wrapper:
+        command = [wrapper, "--resume", session_id]
+        env = dict(os.environ)
+    elif target == "default":
+        command = ["agy", "--resume", session_id]
+        env = dict(os.environ)
+    else:
+        command = ["agy", "--resume", session_id]
+        env = dict(os.environ, HOME=str(accounts()[target][1]))
+    printable = " ".join(shlex.quote(argument) for argument in command)
+    if target != "default" and not wrapper:
+        printable = f"env HOME={shlex.quote(str(accounts()[target][1]))} {printable}"
+    print(f"resume: cd {shlex.quote(cwd)} && {printable}")
+    if not launch:
+        return 0
+    try:
+        return subprocess.call(command, cwd=cwd, env=env)
+    except OSError as error:
+        die(f"can't start agy: {error}")
+
+
+def main(argv):
+    dry = force = listing = launch = False
+    args = []
+    for arg in argv:
+        if arg in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        if arg in ("-n", "--dry-run"):
+            dry = True
+        elif arg == "--force":
+            force = True
+        elif arg == "--resume":
+            launch = True
+        elif arg == "--list":
+            listing = True
+        elif arg.startswith("-"):
+            die(f"unknown option: {arg}")
+        else:
+            args.append(arg)
+    if listing:
+        for row, _ in list_rows():
+            print(row)
+        return 0
+    rows = list_rows()
+    if not args:
+        selected = picker("Move which conversation?", [(row, group) for row, group in rows])
+        if selected is None:
+            return 0
+        launch = True
+        session_id = rows[selected][0].split()[0]
+        targets = [name for name in accounts() if name != next(
+            (account for account, sid, *_ in conversation_entries() if sid == session_id), None)]
+        if not targets:
+            die("no other account is available")
+        if len(targets) == 1:
+            target = targets[0]
+        else:
+            picked = picker("Move to which account?", [(name, None) for name in targets])
+            if picked is None:
+                return 0
+            target = targets[picked]
+    elif len(args) == 2:
+        session_id, target = args
+    else:
+        die("usage: move-agy-session [<id> <account>] [-n|--dry-run] [--force] [--resume]")
+    entry = move(session_id, target, dry, force)
+    if not dry:
+        return resume(target, session_id, entry, launch)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

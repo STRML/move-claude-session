@@ -95,6 +95,16 @@ move-claude-session <session-id> school@server2
 | `--resume` | With `<account>@<host>`, open the moved session on that machine the way the picker does, instead of printing the command. |
 | `--list` | Print the picker's rows, with session IDs and groups, and exit. |
 
+## move-agy-session
+
+Move an Antigravity CLI conversation between local accounts with [move-agy-session](move-agy-session). From the repo root, install it with:
+
+```sh
+ln -s "$PWD/move-agy-session" ~/.local/bin/
+```
+
+Run `move-agy-session` for the picker, or `move-agy-session <id> <account>` to move directly. Add `-n` to preview. The move refuses while agy runs in either account; `--force` prints that it accepts this race. agy takes no lock, and no check run by this tool can close the window against an agy process that starts after the check. A writer can still update a cache between this tool's read and replace of that file, and a running agy's stale write-back can undo this tool's cache write. The tool defers SIGINT and SIGTERM until each cache replace and journal record, and each artifact link or unlink and its journal record, finish. SIGKILL during one of those steps is outside this guarantee and can leave a step without its journal record. The move carries the database and sidecars, annotations, implicit state, presence lock, brain directory, and matching entries in both conversation caches. Any destination artifact or cache entry for that id is refused, even with `--force`. From the picker it then resumes the conversation under the destination account; with `<id> <account>` it prints the resume command, and `--resume` opens it as the picker does.
+
 ## Accounts
 
 An account is any config dir in your home directory with a `projects/` folder in it. Nothing to configure.
@@ -339,7 +349,7 @@ Most of this is documented Claude Code behavior. Titles are the exception: Claud
 ## Tests
 
 ```sh
-python3 -m unittest discover tests
+python3 -m unittest discover -v tests
 ```
 
 The tests build a fake home directory with three accounts and made-up sessions (`tests/fixture.py`), drive the picker through a real pseudo-terminal, and check what moved and how `claude` was launched. The screenshots come from the same fixture: `vhs demo/demo.tape` re-renders them.
