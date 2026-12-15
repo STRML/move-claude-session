@@ -32,6 +32,9 @@ class AgyMoveE2E(unittest.TestCase):
         self.env = dict(os.environ, HOME=self.home)
         self.env["PATH"] = os.path.join(self.tmp, "bin") + os.pathsep + "/usr/bin:/usr/sbin:/bin"
         os.makedirs(self.env["PATH"].split(os.pathsep)[0])
+        lsof = Path(self.env["PATH"].split(os.pathsep)[0], "lsof")
+        lsof.write_text("#!/bin/sh\nexit 1\n")
+        lsof.chmod(0o755)
         for root in (self.default, self.other):
             for subdir in ("conversations", "annotations", "implicit", "presence", "brain", "cache"):
                 os.makedirs(os.path.join(root, subdir), exist_ok=True)
@@ -254,45 +257,58 @@ class AgyMoveE2E(unittest.TestCase):
         moved = self.run_cli(SID, "sigint")
         self.assertEqual(moved.returncode, 0, moved.stderr)
 
-    def test_source_and_destination_cache_changes_abort_move(self):
-        module = load_mover()
-        original = Path(os.path.join(self.default, "cache", "conversation_metadata.json")).read_bytes()
-        original_write = module.atomic_json
+    def test_busy_process_in_either_account_refuses_and_force_warns_once(self):
+        lsof = Path(self.env["PATH"].split(os.pathsep)[0], "lsof")
+        lsof.write_text(
+            '#!/bin/sh\n'
+            'if [ "$3" = "$BUSY_DIRECTORY" ]; then printf "p2468\\ncagy\\n"; exit 0; fi\n'
+            'exit 1\n'
+        )
+        lsof.chmod(0o755)
 
-        def change_source_then_write(path, value, expected=None):
-            if str(path).endswith("conversation_metadata.json") and str(path).startswith(self.other):
-                Path(os.path.join(self.default, "cache", "conversation_metadata.json")).write_bytes(original + b" ")
+        directories = (os.path.join(self.default, "conversations"),
+                       os.path.join(self.default, "cache"),
+                       os.path.join(self.other, "conversations"),
+                       os.path.join(self.other, "cache"))
+        for busy_directory in directories:
+            self.env["BUSY_DIRECTORY"] = busy_directory
+            before = self.snapshot()
+            result = self.run_cli(SID, "sigint")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("2468", result.stderr)
+            self.assertIn("(agy)", result.stderr)
+            self.assertIn("quit agy in both accounts", result.stderr)
+            self.assertEqual(before, self.snapshot())
+
+        self.env["BUSY_DIRECTORY"] = os.path.join(self.other, "conversations")
+        forced = self.run_cli("--force", SID, "sigint")
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        self.assertEqual(forced.stderr.count("--force: agy may be writing to"), 1)
+
+    def test_forward_cache_write_preserves_unrelated_entry_added_after_initial_read(self):
+        module = load_mover()
+        original_write = module.atomic_json
+        destination_cache = Path(self.other, "cache", "conversation_metadata.json")
+        destination_cache.write_text('{"conversations": {}}')
+        injected = False
+
+        def add_entry_before_write(path, value, expected=None):
+            nonlocal injected
+            if Path(path) == destination_cache and not injected:
+                current = json.loads(destination_cache.read_text())
+                current["conversations"]["unrelated"] = {"title": "added during move"}
+                destination_cache.write_text(json.dumps(current))
+                injected = True
             return original_write(path, value)
 
-        before_destination = Path(os.path.join(self.other, "conversations", SID + ".db"))
-        with mock.patch.object(module, "atomic_json", side_effect=change_source_then_write):
-            with self.assertRaises(SystemExit):
-                with mock.patch.dict(os.environ, {"HOME": self.home}):
-                    with contextlib.redirect_stderr(io.StringIO()):
-                        module.move(SID, "sigint", False, True)
-        self.assertFalse(before_destination.exists())
-        self.assertTrue(Path(os.path.join(self.default, "conversations", SID + ".db")).exists())
-        self.assertEqual(Path(os.path.join(self.default, "cache", "conversation_metadata.json")).read_bytes(),
-                         original + b" ")
-
-    def test_cache_mtime_change_aborts_move_even_when_bytes_match(self):
-        module = load_mover()
-        source_cache = Path(self.default, "cache", "conversation_metadata.json")
-        original_write = module.atomic_json
-
-        def touch_source_then_write(path, value, expected=None):
-            if str(path).startswith(self.other) and str(path).endswith("conversation_metadata.json"):
-                stamp = source_cache.stat()
-                os.utime(source_cache, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000))
-            return original_write(path, value)
-
-        with mock.patch.object(module, "atomic_json", side_effect=touch_source_then_write):
+        with mock.patch.object(module, "atomic_json", side_effect=add_entry_before_write):
             with mock.patch.dict(os.environ, {"HOME": self.home}):
                 with contextlib.redirect_stderr(io.StringIO()):
-                    with self.assertRaises(SystemExit):
-                        module.move(SID, "sigint", False, True)
-        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
-        self.assertTrue(source_cache.exists())
+                    module.move(SID, "sigint", False, True)
+        self.assertTrue(injected)
+        saved = json.loads(destination_cache.read_text())["conversations"]
+        self.assertEqual(saved["unrelated"], {"title": "added during move"})
+        self.assertIn(SID, saved)
 
     def test_interrupt_before_cache_commit_removes_installed_copy(self):
         module = load_mover()
@@ -333,32 +349,6 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertTrue(wal.exists())
         self.assertIn(str(wal), error.getvalue())
 
-    def test_cache_rollback_attempts_each_account_and_reports_both(self):
-        module = load_mover()
-        original_write = module.atomic_json
-        restore_calls = []
-
-        def fail_source_restore(root, state):
-            restore_calls.append(root)
-            if root == Path(self.default):
-                raise OSError("source cache restore failed")
-
-        error = io.StringIO()
-        with mock.patch.object(module, "restore_json", side_effect=fail_source_restore):
-            def fail_source_last_cache(path, value, expected=None):
-                if str(path) == os.path.join(self.default, "cache", "last_conversations.json"):
-                    raise OSError("cache write failed")
-                return original_write(path, value)
-
-            with mock.patch.object(module, "atomic_json", side_effect=fail_source_last_cache):
-                with mock.patch.dict(os.environ, {"HOME": self.home}):
-                    with contextlib.redirect_stderr(error):
-                        with self.assertRaises(SystemExit):
-                            module.move(SID, "sigint", False, True)
-        self.assertEqual(set(restore_calls), {Path(self.default), Path(self.other)})
-        self.assertIn("source cache restore failed", error.getvalue())
-        self.assertIn("destination", error.getvalue().lower())
-
     def test_source_change_after_copy_aborts_and_rolls_back_everything(self):
         module = load_mover()
         original_copy = module.copy_artifacts
@@ -396,16 +386,16 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertEqual((brain / "concurrent").read_bytes(), b"new brain data")
         self.assertFalse(Path(self.other, "brain", SID).exists())
 
-    def test_running_check_is_repeated_before_source_deletion(self):
+    def test_account_busy_check_is_repeated_before_source_deletion(self):
         module = load_mover()
         calls = []
 
-        def running_check(db, force):
-            calls.append((db, force))
+        def account_busy_check(*args):
+            calls.append(args)
             if len(calls) == 2:
-                raise SystemExit("conversation became running")
+                raise SystemExit("agy became busy")
 
-        with mock.patch.object(module, "check_running", side_effect=running_check):
+        with mock.patch.object(module, "check_accounts_busy", side_effect=account_busy_check):
             with mock.patch.dict(os.environ, {"HOME": self.home}):
                 with contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit):
@@ -414,55 +404,66 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertTrue(Path(self.default, "conversations", SID + ".db").exists())
         self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
 
-    def test_cache_update_appearing_at_replace_is_not_overwritten(self):
+    def test_semantic_rollback_restores_source_and_preserves_unrelated_entry(self):
         module = load_mover()
         original_json = module.atomic_json
-        cache = Path(self.other, "cache/conversation_metadata.json")
-        concurrent = b'{"conversations": {"other": {"title": "concurrent"}}}\n'
+        source_cache = Path(self.default, "cache/conversation_metadata.json")
+        original_entry = json.loads(source_cache.read_text())["conversations"][SID]
+        destination_cache = Path(self.other, "cache/conversation_metadata.json")
         injected = False
 
-        def concurrent_json(path, value, expected=None):
+        def write_then_inject_and_fail(path, value, expected=None):
             nonlocal injected
-            if Path(path) == cache and not injected:
-                cache.write_bytes(concurrent)
+            if path == source_cache and not injected:
+                original_json(path, value)
+                current = json.loads(source_cache.read_text())
+                current["conversations"]["unrelated"] = {"title": "added during move"}
+                source_cache.write_text(json.dumps(current))
                 injected = True
-            return original_json(path, value, expected)
-
-        with mock.patch.object(module, "atomic_json", side_effect=concurrent_json):
-            with mock.patch.dict(os.environ, {"HOME": self.home}):
-                with contextlib.redirect_stderr(io.StringIO()):
-                    with self.assertRaises(SystemExit):
-                        module.move(SID, "sigint", False, True)
-        self.assertTrue(injected)
-        self.assertEqual(cache.read_bytes(), concurrent)
-        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
-
-    def test_rollback_preserves_cache_changed_after_move_write(self):
-        module = load_mover()
-        original_json = module.atomic_json
-        cache = Path(self.other, "cache/conversation_metadata.json")
-        concurrent = b'{"conversations": {"other": {"title": "concurrent"}}}\n'
-        writes = 0
-
-        def write_then_fail(path, value, expected=None):
-            nonlocal writes
-            writes += 1
-            if path == cache and writes == 1:
-                original_json(path, value, expected)
-                cache.write_bytes(concurrent)
                 return
-            if path == Path(self.other, "cache/last_conversations.json"):
+            if path == Path(self.default, "cache/last_conversations.json"):
                 raise OSError("injected cache failure")
-            return original_json(path, value, expected)
+            return original_json(path, value)
 
         error = io.StringIO()
-        with mock.patch.object(module, "atomic_json", side_effect=write_then_fail):
+        with mock.patch.object(module, "atomic_json", side_effect=write_then_inject_and_fail):
             with mock.patch.dict(os.environ, {"HOME": self.home}):
                 with contextlib.redirect_stderr(error):
                     with self.assertRaises(SystemExit):
                         module.move(SID, "sigint", False, True)
-        self.assertEqual(cache.read_bytes(), concurrent)
-        self.assertIn(f"{cache} changed after the move wrote it; not restored", error.getvalue())
+        source_entries = json.loads(source_cache.read_text())["conversations"]
+        self.assertTrue(injected)
+        self.assertEqual(source_entries[SID], original_entry)
+        self.assertEqual(source_entries["unrelated"], {"title": "added during move"})
+        self.assertNotIn(SID, json.loads(destination_cache.read_text())["conversations"])
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
+
+    def test_unreadable_cache_during_rollback_is_reported_without_overwrite(self):
+        module = load_mover()
+        original_json = module.atomic_json
+        source_cache = Path(self.default, "cache/conversation_metadata.json")
+        unreadable = b"concurrent unreadable cache"
+
+        def make_unreadable_then_fail(path, update, expected=None):
+            if path == source_cache:
+                original_json(path, update)
+                source_cache.write_bytes(unreadable)
+                return
+            if path == Path(self.default, "cache/last_conversations.json"):
+                raise OSError("injected cache failure")
+            return original_json(path, update)
+
+        error = io.StringIO()
+        with mock.patch.object(module, "atomic_json", side_effect=make_unreadable_then_fail):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(error):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, True)
+        self.assertEqual(source_cache.read_bytes(), unreadable)
+        self.assertIn("cache rollback failed", error.getvalue())
+        self.assertIn(str(source_cache), error.getvalue())
+        self.assertTrue(Path(self.default, "conversations", SID + ".db").exists())
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
 
     def test_artifact_created_after_collision_check_is_never_overwritten(self):
         module = load_mover()
@@ -515,7 +516,6 @@ class AgyMoveE2E(unittest.TestCase):
         module = load_mover()
         original_replace = module.os.replace
         cache = Path(self.default, "cache/conversation_metadata.json")
-        original = cache.read_bytes()
         interrupted = False
 
         def interrupt_after_replace(source, destination):
@@ -530,7 +530,9 @@ class AgyMoveE2E(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     module.move(SID, "sigint", False, True)
         self.assertTrue(interrupted)
-        self.assertEqual(cache.read_bytes(), original)
+        self.assertIn(SID, json.loads(cache.read_text())["conversations"])
+        destination_cache = Path(self.other, "cache/conversation_metadata.json")
+        self.assertNotIn(SID, json.loads(destination_cache.read_text())["conversations"])
         self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
 
     def test_default_profile_directory_is_ignored_once(self):
@@ -595,20 +597,9 @@ class AgyMoveE2E(unittest.TestCase):
                         module.move(SID, "sigint", False, True)
         self.assertIn("staging cleanup failed", error.getvalue())
 
-    def test_running_database_refuses_unless_forced(self):
-        db = os.path.join(self.default, "conversations", SID + ".db")
-        child = subprocess.Popen([sys.executable, "-c", "import sys,time; f=open(sys.argv[1]); time.sleep(30)", db])
-        try:
-            result = self.run_cli(SID, "sigint")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("running", result.stderr.lower())
-            forced = self.run_cli("--force", SID, "sigint")
-            self.assertEqual(forced.returncode, 0, forced.stderr)
-        finally:
-            child.terminate()
-            child.wait(timeout=5)
-
     def test_missing_lsof_refuses_unless_forced(self):
+        lsof = Path(self.env["PATH"].split(os.pathsep)[0], "lsof")
+        lsof.unlink()
         self.env["PATH"] = self.env["PATH"].split(os.pathsep)[0]
         before = self.snapshot()
         result = self.run_cli(SID, "sigint")

@@ -32,7 +32,6 @@ ARTIFACTS = (
 JSON_FILES = ("cache/conversation_metadata.json", "cache/last_conversations.json")
 DEFAULT_PROFILE_WARNING = "ignoring ~/.agy-default: 'default' is the ~/.gemini account"
 default_profile_warned = False
-UNCHANGED = object()
 
 
 def die(message):
@@ -206,42 +205,47 @@ def artifact_paths(root, session_id):
     return [path for path in paths if path.exists() or path.is_symlink()]
 
 
-def check_running(db, force):
+def check_accounts_busy(source_name, source, target, destination, force):
     if force:
         return
-    try:
-        result = subprocess.run(["lsof", "-t", str(db)], capture_output=True, text=True)
-    except FileNotFoundError:
-        die("can't check whether the conversation is running because lsof is missing; pass --force to move anyway")
-    except OSError as error:
-        die(f"can't check whether the conversation is running because lsof failed: {error}; pass --force to move anyway")
-    if result.returncode == 0 and result.stdout.strip():
-        die(f"conversation is running (pid {result.stdout.splitlines()[0]}); quit it or pass --force")
-    if result.returncode == 1 and not result.stdout and not result.stderr:
-        return
-    reason = result.stderr.strip() or result.stdout.strip() or f"lsof exited {result.returncode} without a result"
-    die(f"can't determine whether the conversation is running: {reason}; pass --force to move anyway")
+    directories = ((source_name, source / "conversations"), (source_name, source / "cache"),
+                   (target, destination / "conversations"), (target, destination / "cache"))
+    for account, directory in directories:
+        try:
+            result = subprocess.run(["lsof", "-Fpc", "+d", str(directory)],
+                                    capture_output=True, text=True)
+        except FileNotFoundError:
+            die("can't check whether agy is running because lsof is missing; pass --force to move anyway")
+        except OSError as error:
+            die(f"can't check whether agy is running because lsof failed: {error}; pass --force to move anyway")
+        processes = {}
+        current = None
+        valid_output = True
+        for line in result.stdout.splitlines():
+            if line.startswith("p") and line[1:].isdigit():
+                current = line[1:]
+                processes[current] = "unknown command"
+            elif line.startswith("c") and current:
+                processes[current] = line[1:] or "unknown command"
+            elif line.isdigit():
+                processes[line] = "unknown command"
+            else:
+                valid_output = False
+        pids = [pid for pid in processes if pid != str(os.getpid())]
+        if result.returncode == 0 and pids:
+            busy = [f"{pid} ({processes[pid]})" for pid in pids[:3]]
+            die(f"agy may be running in account {account} ({', '.join(busy)}); quit agy in both accounts or pass --force")
+        if result.returncode == 1 and not result.stdout and not result.stderr:
+            continue
+        if (result.returncode == 0 and valid_output and not pids
+                and str(os.getpid()) in processes):
+            continue
+        reason = result.stderr.strip() or result.stdout.strip() or f"lsof exited {result.returncode} without a result"
+        die(f"can't determine whether agy is running in account {account}: {reason}; pass --force to move anyway")
 
 
 def cache_snapshot(path):
-    try:
-        data = path.read_bytes()
-        stamp = path.stat().st_mtime_ns
-    except FileNotFoundError:
-        if path.is_symlink():
-            raise CacheError(f"can't read cache {path}: broken symlink")
-        return None
-    except OSError as error:
-        raise CacheError(f"can't read cache {path}: {error}") from error
-    try:
-        value = json.loads(data.decode("utf-8"))
-    except (UnicodeError, ValueError) as error:
-        raise CacheError(f"invalid JSON in cache {path}: {error}") from error
-    if not isinstance(value, dict):
-        raise CacheError(f"cache {path} must contain a JSON object")
-    if path.name == "conversation_metadata.json" and not isinstance(value.get("conversations"), dict):
-        raise CacheError(f"cache {path} must contain a conversations object")
-    return data, stamp, value
+    return read_json(path, None, metadata=path.name == "conversation_metadata.json")
 
 
 def cache_states(root):
@@ -255,70 +259,22 @@ def json_bytes(value):
     return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-def atomic_json(path, value, expected=UNCHANGED):
+def atomic_json(path, update):
     path.parent.mkdir(parents=True, exist_ok=True)
+    current = cache_snapshot(path)
+    if current is None:
+        current = {"conversations": {}} if path.name == "conversation_metadata.json" else {}
+    value = update(current)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(json_bytes(value))
             stream.flush()
             os.fsync(stream.fileno())
-        if expected is not UNCHANGED and cache_snapshot(path) != expected:
-            raise CacheError(f"cache changed during move: {path}")
-        # A writer can still race between this comparison and os.replace.
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-
-
-def atomic_bytes(path, data, expected=UNCHANGED):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if expected is not UNCHANGED:
-            try:
-                current = path.read_bytes()
-            except FileNotFoundError:
-                current = None
-            if current != expected:
-                raise OSError(f"cache changed during rollback: {path}")
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-
-
-def restore_json(root, state):
-    changed = []
-    for rel, (data, written) in state.items():
-        path = root / rel
-        original = data[0] if data else None
-        current = None
-        try:
-            current = path.read_bytes()
-        except FileNotFoundError:
-            pass
-        if current == original:
-            continue
-        if current != written:
-            changed.append(f"{path} changed after the move wrote it; not restored")
-            continue
-        if original is None:
-            try:
-                if path.read_bytes() != written:
-                    changed.append(f"{path} changed after the move wrote it; not restored")
-                    continue
-                path.unlink()
-            except FileNotFoundError:
-                pass
-        else:
-            atomic_bytes(path, original, written)
-    return changed
 
 
 def size_of(path):
@@ -404,42 +360,88 @@ def remove_installed(paths):
     return errors
 
 
-def account_cache_values(root, state):
-    metadata = state[JSON_FILES[0]][2] if state[JSON_FILES[0]] else {"conversations": {}}
-    last = state[JSON_FILES[1]][2] if state[JSON_FILES[1]] else {}
+def account_cache_values(state):
+    metadata = state[JSON_FILES[0]] if state[JSON_FILES[0]] else {"conversations": {}}
+    last = state[JSON_FILES[1]] if state[JSON_FILES[1]] else {}
     return metadata, last
 
 
-def write_cache(root, relative, original, value, written):
-    path = root / relative
-    if cache_snapshot(path) != original:
-        raise CacheError(f"cache changed during move: {path}")
-    written.setdefault(root, {})[relative] = json_bytes(value)
-    atomic_json(path, value, original)
+def update_account_cache(root, session_id, entry, last_entries, source):
+    def update_metadata(metadata):
+        conversations = dict(metadata["conversations"])
+        if source:
+            conversations.pop(session_id, None)
+        else:
+            conversations[session_id] = entry
+        metadata["conversations"] = conversations
+        return metadata
 
-
-def update_account_cache(root, state, session_id, entry, last_entries, source, written):
-    metadata, last = account_cache_values(root, state)
-    metadata = dict(metadata)
-    conversations = dict(metadata["conversations"])
-    if source:
-        conversations.pop(session_id, None)
-    else:
-        conversations[session_id] = entry
-    metadata["conversations"] = conversations
-    if source:
-        last = {cwd: value for cwd, value in last.items() if value != session_id}
-    else:
-        last = dict(last)
+    def update_last(last):
+        if source:
+            return {cwd: value for cwd, value in last.items() if value != session_id}
         last.update(last_entries)
-    write_cache(root, JSON_FILES[0], state[JSON_FILES[0]], metadata, written)
-    write_cache(root, JSON_FILES[1], state[JSON_FILES[1]], last, written)
+        return last
+
+    atomic_json(root / JSON_FILES[0], update_metadata)
+    atomic_json(root / JSON_FILES[1], update_last)
+
+
+def rollback_account_cache(root, session_id, source, original_entry, had_entry,
+                           original_last_entries, destination_last_before, entry):
+    def restore_metadata(metadata):
+        conversations = dict(metadata["conversations"])
+        if source and had_entry:
+            conversations[session_id] = original_entry
+        elif source:
+            conversations.pop(session_id, None)
+        elif conversations.get(session_id) == entry:
+            conversations.pop(session_id, None)
+        metadata["conversations"] = conversations
+        return metadata
+
+    def restore_last(last):
+        if source:
+            for cwd, value in list(last.items()):
+                if value == session_id:
+                    last.pop(cwd)
+            last.update(original_last_entries)
+            return last
+        for cwd in destination_last_before:
+            if last.get(cwd) != session_id:
+                continue
+            had_previous, previous = destination_last_before[cwd]
+            if not had_previous:
+                last.pop(cwd, None)
+            else:
+                last[cwd] = previous
+        return last
+
+    errors = []
+    for relative, update in ((JSON_FILES[0], restore_metadata), (JSON_FILES[1], restore_last)):
+        path = root / relative
+        try:
+            atomic_json(path, update)
+        except BaseException as error:
+            errors.append(f"{path}: {error}")
+    return errors
+
+
+def cache_originals(state, session_id):
+    metadata, last = account_cache_values(state)
+    conversations = metadata["conversations"]
+    return (session_id in conversations, conversations.get(session_id),
+            {cwd: value for cwd, value in last.items() if value == session_id})
+
+
+def destination_last_before(state, last_entries):
+    _, last = account_cache_values(state)
+    return {cwd: (cwd in last, last.get(cwd)) for cwd in last_entries}
 
 
 def destination_collisions(root, session_id, state):
     collisions = [root / folder / name.format(id=session_id) for folder, name in ARTIFACTS]
     collisions = [path for path in collisions if path.exists() or path.is_symlink()]
-    metadata, last = account_cache_values(root, state)
+    metadata, last = account_cache_values(state)
     if session_id in metadata["conversations"]:
         collisions.append(root / JSON_FILES[0])
     if session_id in last.values():
@@ -482,8 +484,11 @@ def move(session_id, target, dry, force):
     destination, _ = available[target]
     if roots_overlap(source, destination):
         die("source and destination account roots are the same or overlap")
-    check_running(db, force)
     sources = artifact_paths(source, session_id)
+    if force:
+        print(f"--force: agy may be writing to {source_name} or {target} while this moves; "
+              "a write that lands mid-move can be lost", file=sys.stderr)
+    check_accounts_busy(source_name, source, target, destination, force)
     try:
         source_state = cache_states(source)
         destination_state = cache_states(destination)
@@ -492,9 +497,11 @@ def move(session_id, target, dry, force):
     collisions = destination_collisions(destination, session_id, destination_state)
     if collisions:
         die("destination collision: " + ", ".join(str(path) for path in collisions))
-    metadata, last = account_cache_values(source, source_state)
+    metadata, last = account_cache_values(source_state)
     entry = metadata["conversations"].get(session_id, {})
     last_entries = {cwd: value for cwd, value in last.items() if value == session_id}
+    had_source_entry, original_source_entry, original_source_last = cache_originals(source_state, session_id)
+    original_destination_last = destination_last_before(destination_state, last_entries)
     if dry:
         print(f"would move {session_id} from {source_name} to {target}:")
         for path in sources:
@@ -504,31 +511,28 @@ def move(session_id, target, dry, force):
     stage = Path(tempfile.mkdtemp(prefix=f".move-agy-session-{session_id}-", dir=destination))
     source_files = source_snapshot(sources, source)
     installed = []
-    written_caches = {}
+    cache_roots = []
     try:
         staged = copy_artifacts(sources, source, stage)
         install_artifacts(staged, destination, installed)
-        update_account_cache(destination, destination_state, session_id, entry, last_entries, False, written_caches)
-        update_account_cache(source, source_state, session_id, entry, last_entries, True, written_caches)
-        check_running(db, force)
+        cache_roots.append(destination)
+        update_account_cache(destination, session_id, entry, last_entries, False)
+        cache_roots.append(source)
+        update_account_cache(source, session_id, entry, last_entries, True)
         if source_snapshot(sources, source) != source_files:
             raise OSError("source artifacts changed during move")
+        check_accounts_busy(source_name, source, target, destination, force)
     except BaseException as error:
         rollback_errors = []
         rollback_status = []
-        for root, state in ((source, source_state), (destination, destination_state)):
-            written = written_caches.get(root, {})
-            if not written:
-                continue
-            try:
-                changed = restore_json(root, {rel: (state[rel], contents) for rel, contents in written.items()})
-                role = "source" if root == source else "destination"
-                outcome = "cache rollback partial" if changed else "cache restored"
-                rollback_status.append(f"{role} {outcome} for {root}")
-                rollback_status.extend(changed)
-            except BaseException as restore_error:
-                role = "source" if root == source else "destination"
-                rollback_status.append(f"{role} cache restore failed for {root}: {restore_error}")
+        for root in reversed(cache_roots):
+            role = "source" if root == source else "destination"
+            errors = rollback_account_cache(root, session_id, root == source,
+                                            original_source_entry, had_source_entry,
+                                            original_source_last, original_destination_last, entry)
+            outcome = "cache restored" if not errors else "cache rollback failed"
+            rollback_status.append(f"{role} {outcome} for {root}")
+            rollback_status.extend(errors)
         rollback_errors.extend(remove_installed(installed))
         try:
             shutil.rmtree(stage)
