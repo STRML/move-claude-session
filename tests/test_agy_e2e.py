@@ -4,6 +4,7 @@ import json
 import importlib.machinery
 import importlib.util
 import os
+import shlex
 from pathlib import Path
 import shutil
 import subprocess
@@ -258,7 +259,7 @@ class AgyMoveE2E(unittest.TestCase):
         original = Path(os.path.join(self.default, "cache", "conversation_metadata.json")).read_bytes()
         original_write = module.atomic_json
 
-        def change_source_then_write(path, value):
+        def change_source_then_write(path, value, expected=None):
             if str(path).endswith("conversation_metadata.json") and str(path).startswith(self.other):
                 Path(os.path.join(self.default, "cache", "conversation_metadata.json")).write_bytes(original + b" ")
             return original_write(path, value)
@@ -279,7 +280,7 @@ class AgyMoveE2E(unittest.TestCase):
         source_cache = Path(self.default, "cache", "conversation_metadata.json")
         original_write = module.atomic_json
 
-        def touch_source_then_write(path, value):
+        def touch_source_then_write(path, value, expected=None):
             if str(path).startswith(self.other) and str(path).endswith("conversation_metadata.json"):
                 stamp = source_cache.stat()
                 os.utime(source_cache, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000))
@@ -298,7 +299,7 @@ class AgyMoveE2E(unittest.TestCase):
         original_write = module.atomic_json
         calls = 0
 
-        def interrupt_on_cache_write(path, value):
+        def interrupt_on_cache_write(path, value, expected=None):
             nonlocal calls
             calls += 1
             if calls == 1:
@@ -344,7 +345,7 @@ class AgyMoveE2E(unittest.TestCase):
 
         error = io.StringIO()
         with mock.patch.object(module, "restore_json", side_effect=fail_source_restore):
-            def fail_source_last_cache(path, value):
+            def fail_source_last_cache(path, value, expected=None):
                 if str(path) == os.path.join(self.default, "cache", "last_conversations.json"):
                     raise OSError("cache write failed")
                 return original_write(path, value)
@@ -357,6 +358,242 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertEqual(set(restore_calls), {Path(self.default), Path(self.other)})
         self.assertIn("source cache restore failed", error.getvalue())
         self.assertIn("destination", error.getvalue().lower())
+
+    def test_source_change_after_copy_aborts_and_rolls_back_everything(self):
+        module = load_mover()
+        original_copy = module.copy_artifacts
+        db = Path(self.default, "conversations", SID + ".db")
+
+        def change_after_copy(sources, source_root, stage):
+            staged = original_copy(sources, source_root, stage)
+            db.write_bytes(b"newer database")
+            return staged
+
+        with mock.patch.object(module, "copy_artifacts", side_effect=change_after_copy):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, True)
+        self.assertEqual(db.read_bytes(), b"newer database")
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
+        self.assertIn(SID, json.loads(Path(self.default, "cache/conversation_metadata.json").read_text())["conversations"])
+
+    def test_new_brain_file_after_copy_aborts_and_restores_caches(self):
+        module = load_mover()
+        original_copy = module.copy_artifacts
+        brain = Path(self.default, "brain", SID)
+
+        def add_brain_file_after_copy(sources, source_root, stage):
+            staged = original_copy(sources, source_root, stage)
+            (brain / "concurrent").write_bytes(b"new brain data")
+            return staged
+
+        with mock.patch.object(module, "copy_artifacts", side_effect=add_brain_file_after_copy):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, True)
+        self.assertEqual((brain / "concurrent").read_bytes(), b"new brain data")
+        self.assertFalse(Path(self.other, "brain", SID).exists())
+
+    def test_running_check_is_repeated_before_source_deletion(self):
+        module = load_mover()
+        calls = []
+
+        def running_check(db, force):
+            calls.append((db, force))
+            if len(calls) == 2:
+                raise SystemExit("conversation became running")
+
+        with mock.patch.object(module, "check_running", side_effect=running_check):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, False)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(Path(self.default, "conversations", SID + ".db").exists())
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
+
+    def test_cache_update_appearing_at_replace_is_not_overwritten(self):
+        module = load_mover()
+        original_json = module.atomic_json
+        cache = Path(self.other, "cache/conversation_metadata.json")
+        concurrent = b'{"conversations": {"other": {"title": "concurrent"}}}\n'
+        injected = False
+
+        def concurrent_json(path, value, expected=None):
+            nonlocal injected
+            if Path(path) == cache and not injected:
+                cache.write_bytes(concurrent)
+                injected = True
+            return original_json(path, value, expected)
+
+        with mock.patch.object(module, "atomic_json", side_effect=concurrent_json):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, True)
+        self.assertTrue(injected)
+        self.assertEqual(cache.read_bytes(), concurrent)
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
+
+    def test_rollback_preserves_cache_changed_after_move_write(self):
+        module = load_mover()
+        original_json = module.atomic_json
+        cache = Path(self.other, "cache/conversation_metadata.json")
+        concurrent = b'{"conversations": {"other": {"title": "concurrent"}}}\n'
+        writes = 0
+
+        def write_then_fail(path, value, expected=None):
+            nonlocal writes
+            writes += 1
+            if path == cache and writes == 1:
+                original_json(path, value, expected)
+                cache.write_bytes(concurrent)
+                return
+            if path == Path(self.other, "cache/last_conversations.json"):
+                raise OSError("injected cache failure")
+            return original_json(path, value, expected)
+
+        error = io.StringIO()
+        with mock.patch.object(module, "atomic_json", side_effect=write_then_fail):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(error):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, True)
+        self.assertEqual(cache.read_bytes(), concurrent)
+        self.assertIn(f"{cache} changed after the move wrote it; not restored", error.getvalue())
+
+    def test_artifact_created_after_collision_check_is_never_overwritten(self):
+        module = load_mover()
+        original_link = module.os.link
+        artifact = Path(self.other, "conversations", SID + ".db")
+        concurrent = b"concurrent artifact"
+        injected = False
+
+        def create_before_link(source, destination, *args, **kwargs):
+            nonlocal injected
+            if Path(destination) == artifact and not injected:
+                artifact.write_bytes(concurrent)
+                injected = True
+            return original_link(source, destination, *args, **kwargs)
+
+        with mock.patch.object(module.os, "link", side_effect=create_before_link):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, True)
+        self.assertTrue(injected)
+        self.assertEqual(artifact.read_bytes(), concurrent)
+        self.assertTrue(Path(self.default, "conversations", SID + ".db").exists())
+
+    def test_brain_directory_claim_refuses_a_concurrent_creator(self):
+        module = load_mover()
+        original_mkdir = module.os.mkdir
+        brain = Path(self.other, "brain", SID)
+        injected = False
+
+        def create_before_mkdir(path, *args, **kwargs):
+            nonlocal injected
+            if Path(path) == brain and not injected:
+                injected = True
+                original_mkdir(path, *args, **kwargs)
+                (brain / "concurrent").write_bytes(b"concurrent brain")
+                raise FileExistsError(path)
+            return original_mkdir(path, *args, **kwargs)
+
+        with mock.patch.object(module.os, "mkdir", side_effect=create_before_mkdir):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, True)
+        self.assertTrue(injected)
+        self.assertEqual((brain / "concurrent").read_bytes(), b"concurrent brain")
+        self.assertTrue(Path(self.default, "brain", SID, "note").exists())
+
+    def test_cache_write_interrupt_after_replace_is_rolled_back(self):
+        module = load_mover()
+        original_replace = module.os.replace
+        cache = Path(self.default, "cache/conversation_metadata.json")
+        original = cache.read_bytes()
+        interrupted = False
+
+        def interrupt_after_replace(source, destination):
+            nonlocal interrupted
+            original_replace(source, destination)
+            if Path(destination) == cache and not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt
+
+        with mock.patch.object(module.os, "replace", side_effect=interrupt_after_replace):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with self.assertRaises(KeyboardInterrupt):
+                    module.move(SID, "sigint", False, True)
+        self.assertTrue(interrupted)
+        self.assertEqual(cache.read_bytes(), original)
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
+
+    def test_default_profile_directory_is_ignored_once(self):
+        reserved = Path(self.home, ".agy-default", ".gemini", "antigravity-cli")
+        (reserved / "conversations").mkdir(parents=True)
+        (reserved / "conversations" / f"{SID}.db").write_bytes(b"wrong account")
+        result = self.run_cli("--force", SID, "sigint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("ignoring ~/.agy-default: 'default' is the ~/.gemini account"), 1)
+        self.assertEqual(Path(self.other, "conversations", SID + ".db").read_bytes(), b"database")
+        self.assertEqual((reserved / "conversations" / f"{SID}.db").read_bytes(), b"wrong account")
+
+    def test_resume_command_quotes_home_executable_cwd_and_arguments(self):
+        spaced_home = Path(self.tmp, "Sam Reed; touch injected")
+        spaced_home.mkdir()
+        account_root = spaced_home / ".agy-sigint/.gemini/antigravity-cli"
+        account_root.mkdir(parents=True)
+        module = load_mover()
+        printed = io.StringIO()
+        env = dict(os.environ, HOME=str(spaced_home))
+        cwd = Path(self.tmp, "cwd ; touch injected")
+        cwd.mkdir()
+        prior_cwd = os.getcwd()
+        try:
+            os.chdir(cwd)
+            with mock.patch.dict(os.environ, env), mock.patch.object(module.shutil, "which", return_value=None):
+                with contextlib.redirect_stdout(printed):
+                    module.resume("sigint", "id with spaces;touch marker", {}, False)
+        finally:
+            os.chdir(prior_cwd)
+        line = printed.getvalue().strip()
+        self.assertIn("HOME=" + shlex.quote(str(spaced_home / ".agy-sigint")), line)
+        self.assertIn(shlex.quote("id with spaces;touch marker"), line)
+        self.assertIn("cd " + shlex.quote(os.path.realpath(cwd)), line)
+        self.assertFalse((cwd / "injected").exists())
+
+    def test_malformed_workspace_uri_does_not_break_listing_or_other_move(self):
+        metadata = Path(self.default, "cache/conversation_metadata.json")
+        value = json.loads(metadata.read_text())
+        value["conversations"][SID]["summary"]["WorkspaceURIs"] = ["file://["]
+        metadata.write_text(json.dumps(value))
+        listed = self.run_cli("--list")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn(SID, listed.stdout)
+        moved = self.run_cli("--force", SID, "sigint")
+        self.assertEqual(moved.returncode, 0, moved.stderr)
+
+    def test_stage_cleanup_failure_is_reported(self):
+        module = load_mover()
+        original_rmtree = module.shutil.rmtree
+        error = io.StringIO()
+
+        def fail_stage(path, *args, **kwargs):
+            if str(path).startswith(str(Path(self.other) / ".move-agy-session-")):
+                raise OSError("injected staging cleanup failure")
+            return original_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(module.shutil, "rmtree", side_effect=fail_stage):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(error):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, True)
+        self.assertIn("staging cleanup failed", error.getvalue())
 
     def test_running_database_refuses_unless_forced(self):
         db = os.path.join(self.default, "conversations", SID + ".db")

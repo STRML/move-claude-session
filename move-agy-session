@@ -30,6 +30,9 @@ ARTIFACTS = (
     ("brain", "{id}"),
 )
 JSON_FILES = ("cache/conversation_metadata.json", "cache/last_conversations.json")
+DEFAULT_PROFILE_WARNING = "ignoring ~/.agy-default: 'default' is the ~/.gemini account"
+default_profile_warned = False
+UNCHANGED = object()
 
 
 def die(message):
@@ -38,12 +41,18 @@ def die(message):
 
 
 def accounts():
+    global default_profile_warned
     home = Path.home()
     found = {}
     default = home.joinpath(*DEFAULT_ROOT)
     if default.is_dir():
         found["default"] = (default, home)
     for path in sorted(home.glob(".agy-*")):
+        if path.name == ".agy-default":
+            if not default_profile_warned:
+                print(DEFAULT_PROFILE_WARNING, file=sys.stderr)
+                default_profile_warned = True
+            continue
         root = path.joinpath(*DEFAULT_ROOT)
         if path.is_dir() and root.is_dir():
             found[path.name[5:]] = (root, path)
@@ -105,7 +114,10 @@ def workspace(entry):
     for uri in uris:
         if not isinstance(uri, str):
             continue
-        parsed = urlparse(uri)
+        try:
+            parsed = urlparse(uri)
+        except ValueError:
+            continue
         if parsed.scheme == "file":
             path = unquote(parsed.path)
             if parsed.netloc:
@@ -239,22 +251,28 @@ def cache_states(root):
     return state
 
 
-def atomic_json(path, value):
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def atomic_json(path, value, expected=UNCHANGED):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(json_bytes(value))
             stream.flush()
             os.fsync(stream.fileno())
+        if expected is not UNCHANGED and cache_snapshot(path) != expected:
+            raise CacheError(f"cache changed during move: {path}")
+        # A writer can still race between this comparison and os.replace.
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
 
 
-def atomic_bytes(path, data):
+def atomic_bytes(path, data, expected=UNCHANGED):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -262,6 +280,13 @@ def atomic_bytes(path, data):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if expected is not UNCHANGED:
+            try:
+                current = path.read_bytes()
+            except FileNotFoundError:
+                current = None
+            if current != expected:
+                raise OSError(f"cache changed during rollback: {path}")
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -269,7 +294,8 @@ def atomic_bytes(path, data):
 
 
 def restore_json(root, state):
-    for rel, data in state.items():
+    changed = []
+    for rel, (data, written) in state.items():
         path = root / rel
         original = data[0] if data else None
         current = None
@@ -279,10 +305,20 @@ def restore_json(root, state):
             pass
         if current == original:
             continue
+        if current != written:
+            changed.append(f"{path} changed after the move wrote it; not restored")
+            continue
         if original is None:
-            path.unlink(missing_ok=True)
+            try:
+                if path.read_bytes() != written:
+                    changed.append(f"{path} changed after the move wrote it; not restored")
+                    continue
+                path.unlink()
+            except FileNotFoundError:
+                pass
         else:
-            atomic_bytes(path, original)
+            atomic_bytes(path, original, written)
+    return changed
 
 
 def size_of(path):
@@ -306,20 +342,59 @@ def copy_artifacts(sources, source_root, stage):
     return staged
 
 
+def source_snapshot(sources, source_root):
+    snapshot = {}
+    for source in sources:
+        candidates = [source]
+        if source.relative_to(source_root).parts[0] == "brain" and source.is_dir() and not source.is_symlink():
+            candidates = []
+            for folder, dirs, files in os.walk(source):
+                symlink_dirs = [name for name in dirs if (Path(folder) / name).is_symlink()]
+                candidates.extend(Path(folder) / name for name in symlink_dirs)
+                dirs[:] = [name for name in dirs if not (Path(folder) / name).is_symlink()]
+                candidates.extend(Path(folder) / name for name in files)
+        for path in candidates:
+            try:
+                stat = path.lstat()
+            except FileNotFoundError:
+                continue
+            snapshot[str(path.relative_to(source_root))] = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return snapshot
+
+
 def install_artifacts(staged, destination, installed):
     for temporary, relative in staged:
         path = destination / relative
-        if path.exists() or path.is_symlink():
-            raise OSError(f"destination collision appeared during move: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(temporary, path)
-        installed.append(path)
+        identity = temporary.lstat()
+        record = {"path": path, "identity": (identity.st_dev, identity.st_ino),
+                  "temporary": temporary, "directory": temporary.is_dir() and not temporary.is_symlink(),
+                  "collision": False}
+        installed.append(record)
+        try:
+            if record["directory"]:
+                os.mkdir(path)
+                os.rename(temporary, path)
+            else:
+                os.link(temporary, path, follow_symlinks=False)
+                temporary.unlink()
+        except FileExistsError:
+            record["collision"] = True
+            raise OSError(f"destination collision appeared during move: {path}")
 
 
 def remove_installed(paths):
     errors = []
-    for path in reversed(paths):
+    for record in reversed(paths):
+        path = record["path"]
         try:
+            if record["collision"] or not (path.exists() or path.is_symlink()):
+                continue
+            stat = path.lstat()
+            if (stat.st_dev, stat.st_ino) != record["identity"]:
+                if record["directory"] and record["temporary"].exists() and not any(path.iterdir()):
+                    path.rmdir()
+                continue
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
             else:
@@ -339,8 +414,8 @@ def write_cache(root, relative, original, value, written):
     path = root / relative
     if cache_snapshot(path) != original:
         raise CacheError(f"cache changed during move: {path}")
-    atomic_json(path, value)
-    written.setdefault(root, set()).add(relative)
+    written.setdefault(root, {})[relative] = json_bytes(value)
+    atomic_json(path, value, original)
 
 
 def update_account_cache(root, state, session_id, entry, last_entries, source, written):
@@ -427,6 +502,7 @@ def move(session_id, target, dry, force):
         print("(dry run, nothing changed)")
         return entry
     stage = Path(tempfile.mkdtemp(prefix=f".move-agy-session-{session_id}-", dir=destination))
+    source_files = source_snapshot(sources, source)
     installed = []
     written_caches = {}
     try:
@@ -434,22 +510,32 @@ def move(session_id, target, dry, force):
         install_artifacts(staged, destination, installed)
         update_account_cache(destination, destination_state, session_id, entry, last_entries, False, written_caches)
         update_account_cache(source, source_state, session_id, entry, last_entries, True, written_caches)
+        check_running(db, force)
+        if source_snapshot(sources, source) != source_files:
+            raise OSError("source artifacts changed during move")
     except BaseException as error:
         rollback_errors = []
         rollback_status = []
         for root, state in ((source, source_state), (destination, destination_state)):
-            written = written_caches.get(root, set())
+            written = written_caches.get(root, {})
             if not written:
                 continue
             try:
-                restore_json(root, {rel: state[rel] for rel in written})
+                changed = restore_json(root, {rel: (state[rel], contents) for rel, contents in written.items()})
                 role = "source" if root == source else "destination"
-                rollback_status.append(f"{role} cache restored for {root}")
+                outcome = "cache rollback partial" if changed else "cache restored"
+                rollback_status.append(f"{role} {outcome} for {root}")
+                rollback_status.extend(changed)
             except BaseException as restore_error:
                 role = "source" if root == source else "destination"
                 rollback_status.append(f"{role} cache restore failed for {root}: {restore_error}")
         rollback_errors.extend(remove_installed(installed))
-        shutil.rmtree(stage, ignore_errors=True)
+        try:
+            shutil.rmtree(stage)
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_error:
+            rollback_errors.append(f"staging cleanup failed for {stage}: {cleanup_error}")
         if rollback_status:
             print("cache rollback: " + "; ".join(rollback_status), file=sys.stderr)
         if rollback_errors:
@@ -457,7 +543,6 @@ def move(session_id, target, dry, force):
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
         die(f"move failed: {error}")
-    shutil.rmtree(stage, ignore_errors=True)
     delete_errors = []
     delete_interrupt = None
     for path in sources:
@@ -474,6 +559,11 @@ def move(session_id, target, dry, force):
               file=sys.stderr)
         if delete_interrupt:
             raise delete_interrupt
+        raise SystemExit(1)
+    try:
+        shutil.rmtree(stage)
+    except OSError as error:
+        print(f"move committed, but staging cleanup failed for {stage}: {error}", file=sys.stderr)
         raise SystemExit(1)
     print(f"moved {session_id} from {source_name} to {target}")
     return entry
@@ -496,9 +586,9 @@ def resume(target, session_id, entry, launch):
     else:
         command = ["agy", "--resume", session_id]
         env = dict(os.environ, HOME=str(accounts()[target][1]))
-    printable = " ".join(command)
+    printable = " ".join(shlex.quote(argument) for argument in command)
     if target != "default" and not wrapper:
-        printable = f"env HOME={accounts()[target][1]} {printable}"
+        printable = f"env HOME={shlex.quote(str(accounts()[target][1]))} {printable}"
     print(f"resume: cd {shlex.quote(cwd)} && {printable}")
     if not launch:
         return 0
