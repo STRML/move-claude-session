@@ -235,25 +235,34 @@ class AgyMoveE2E(unittest.TestCase):
         forced = self.run_cli("--force", SID, "sigint")
         self.assertEqual(forced.returncode, 0, forced.stderr)
 
+    def test_lsof_mount_warnings_do_not_block_the_move(self):
+        lsof = Path(self.env["PATH"].split(os.pathsep)[0], "lsof")
+        lsof.write_text(
+            "#!/bin/sh\n"
+            "case \" $* \" in *' -w '*) ;; *) echo 'lsof: WARNING: cannot stat smbfs file system /Volumes/x' >&2 ;; esac\n"
+            "exit 1\n"
+        )
+        lsof.chmod(0o755)
+        result = self.run_cli(SID, "sigint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_lsof_pid_refuses_and_exit_one_without_output_allows_move(self):
         lsof = os.path.join(self.env["PATH"].split(os.pathsep)[0], "lsof")
         Path(lsof).write_text("#!/bin/sh\nprintf '%s' \"$FAKE_LSOF_OUT\"\nexit \"$FAKE_LSOF_EXIT\"\n")
         os.chmod(lsof, 0o755)
-        self.env["FAKE_LSOF_EXIT"] = "0"
-        self.env["FAKE_LSOF_OUT"] = "1234"
+        self.env["FAKE_LSOF_EXIT"] = "1"
+        self.env["FAKE_LSOF_OUT"] = "p1234\ncagy\nf32\n"
         before = self.snapshot()
         result = self.run_cli(SID, "sigint")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("1234", result.stderr)
         self.assertEqual(before, self.snapshot())
-        self.env["FAKE_LSOF_EXIT"] = "1"
-        self.env["FAKE_LSOF_OUT"] = "permission denied"
+        Path(lsof).write_text("#!/bin/sh\necho 'lsof: permission denied' >&2\nexit 1\n")
         failed_check = self.run_cli(SID, "sigint")
         self.assertNotEqual(failed_check.returncode, 0)
         self.assertIn("permission denied", failed_check.stderr.lower())
         self.assertEqual(before, self.snapshot())
-        self.env["FAKE_LSOF_EXIT"] = "1"
-        self.env["FAKE_LSOF_OUT"] = ""
+        Path(lsof).write_text("#!/bin/sh\nexit 1\n")
         moved = self.run_cli(SID, "sigint")
         self.assertEqual(moved.returncode, 0, moved.stderr)
 
@@ -261,7 +270,8 @@ class AgyMoveE2E(unittest.TestCase):
         lsof = Path(self.env["PATH"].split(os.pathsep)[0], "lsof")
         lsof.write_text(
             '#!/bin/sh\n'
-            'if [ "$3" = "$BUSY_DIRECTORY" ]; then printf "p2468\\ncagy\\n"; exit 0; fi\n'
+            'for last; do :; done\n'
+            'if [ "$last" = "$BUSY_DIRECTORY" ]; then printf "p2468\\ncagy\\n"; exit 0; fi\n'
             'exit 1\n'
         )
         lsof.chmod(0o755)

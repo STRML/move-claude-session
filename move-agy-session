@@ -212,36 +212,34 @@ def check_accounts_busy(source_name, source, target, destination, force):
                    (target, destination / "conversations"), (target, destination / "cache"))
     for account, directory in directories:
         try:
-            result = subprocess.run(["lsof", "-Fpc", "+d", str(directory)],
+            result = subprocess.run(["lsof", "-w", "-Fpc", "+d", str(directory)],
                                     capture_output=True, text=True)
         except FileNotFoundError:
             die("can't check whether agy is running because lsof is missing; pass --force to move anyway")
         except OSError as error:
             die(f"can't check whether agy is running because lsof failed: {error}; pass --force to move anyway")
-        processes = {}
-        current = None
-        valid_output = True
-        for line in result.stdout.splitlines():
-            if line.startswith("p") and line[1:].isdigit():
-                current = line[1:]
-                processes[current] = "unknown command"
-            elif line.startswith("c") and current:
-                processes[current] = line[1:] or "unknown command"
-            elif line.isdigit():
-                processes[line] = "unknown command"
-            else:
-                valid_output = False
+        processes = lsof_processes(result.stdout)
         pids = [pid for pid in processes if pid != str(os.getpid())]
-        if result.returncode == 0 and pids:
+        if pids:
             busy = [f"{pid} ({processes[pid]})" for pid in pids[:3]]
             die(f"agy may be running in account {account} ({', '.join(busy)}); quit agy in both accounts or pass --force")
-        if result.returncode == 1 and not result.stdout and not result.stderr:
+        if result.returncode in (0, 1) and not result.stderr.strip():
             continue
-        if (result.returncode == 0 and valid_output and not pids
-                and str(os.getpid()) in processes):
-            continue
-        reason = result.stderr.strip() or result.stdout.strip() or f"lsof exited {result.returncode} without a result"
+        reason = result.stderr.strip() or f"lsof exited {result.returncode} without a result"
         die(f"can't determine whether agy is running in account {account}: {reason}; pass --force to move anyway")
+
+
+def lsof_processes(output):
+    """pid -> command from lsof -F output; f (file) and other field lines are skipped."""
+    processes = {}
+    current = None
+    for line in output.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            current = line[1:]
+            processes[current] = "unknown command"
+        elif line.startswith("c") and current:
+            processes[current] = line[1:] or "unknown command"
+    return processes
 
 
 def cache_snapshot(path):
