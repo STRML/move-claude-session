@@ -491,6 +491,35 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertTrue(Path(destination, SID + ".db-wal").exists())
         self.assertTrue(Path(destination, SID + ".db-shm").exists())
 
+    def test_rollback_relinks_sidecars_before_the_database(self):
+        module = load_mover()
+        source = Path(self.default, "conversations")
+        original_link = module.os.link
+        original_replace = module.os.replace
+        relinked = []
+
+        def fail_wal_relink(src, dst, *args, **kwargs):
+            if Path(dst).parent == source and Path(dst).name.startswith(SID + ".db"):
+                relinked.append(Path(dst).name)
+                if Path(dst).name == SID + ".db-wal":
+                    raise OSError("injected wal relink failure")
+            return original_link(src, dst, *args, **kwargs)
+
+        def fail_cache_replace(src, target):
+            if Path(target) == Path(self.other, "cache/conversation_metadata.json"):
+                raise OSError("injected cache failure")
+            return original_replace(src, target)
+
+        with mock.patch.object(module.os, "replace", side_effect=fail_cache_replace), \
+                mock.patch.object(module.os, "link", side_effect=fail_wal_relink):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    module.move(SID, "sigint", False, True)
+        self.assertEqual(relinked[:2], [SID + ".db-shm", SID + ".db-wal"])
+        self.assertFalse(Path(source, SID + ".db").exists(), "a source db must never be back without its WAL")
+        for suffix in (".db", ".db-wal", ".db-shm"):
+            self.assertTrue(Path(self.other, "conversations", SID + suffix).exists())
+
     def test_failed_cache_replace_does_not_undo_another_writers_matching_entry(self):
         module = load_mover()
         destination = Path(self.other, "cache/conversation_metadata.json")

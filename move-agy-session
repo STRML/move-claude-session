@@ -369,22 +369,42 @@ def unlink_file_artifacts(sources, journal):
         defer_interrupts(unlink_and_record)
 
 
+def withdraw_restored_group(journal, restored, group):
+    """Take back the sidecars already relinked to the source when their database cannot follow."""
+    errors = []
+    for record in journal:
+        source = record["source"]
+        if id(record) not in restored or source.parent.name != "conversations":
+            continue
+        if source.name.split(".db", 1)[0] + ".db" != group:
+            continue
+        try:
+            if identity(source) == record["identity"]:
+                source.unlink()
+            restored.discard(id(record))
+        except OSError as error:
+            errors.append(f"{source}: {error}")
+    return errors
+
+
 def rollback_artifacts(journal):
     errors = []
     restored = set()
     blocked = set()
-    order = {source: index for index, source in enumerate(rollback_artifacts_in_order(
-        [record["source"] for record in journal]))}
+    sources = [record["source"] for record in journal]
+    link_order = {source: index for index, source in enumerate(ordered_artifacts(sources))}
+    order = {source: index for index, source in enumerate(rollback_artifacts_in_order(sources))}
     blocked_database_groups = set()
     for record in journal:
         source = record["source"]
         if (source.parent.name == "conversations" and source.name.endswith(".db")
                 and (source.exists() or source.is_symlink()) and identity(source) != record["identity"]):
             blocked_database_groups.add(source.name)
-    for record in sorted(journal, key=lambda item: order[item["source"]]):
+            errors.append(f"source name reappeared; kept destination artifact: {source}")
+    for record in sorted(journal, key=lambda item: link_order[item["source"]]):
         source, target = record["source"], record["target"]
         group = source.name.split(".db", 1)[0] + ".db"
-        if (source.parent.name == "conversations" and source.name.endswith((".db-wal", ".db-shm"))
+        if (source.parent.name == "conversations" and source.name.endswith((".db", ".db-wal", ".db-shm"))
                 and group in blocked_database_groups):
             continue
         try:
@@ -422,7 +442,9 @@ def rollback_artifacts(journal):
             errors.append(f"{source}: {error}")
             blocked.add(id(record))
             if source.parent.name == "conversations" and source.name.endswith((".db", "-wal", "-shm")):
-                blocked_database_groups.add(source.name.split(".db", 1)[0] + ".db")
+                group = source.name.split(".db", 1)[0] + ".db"
+                blocked_database_groups.add(group)
+                errors.extend(withdraw_restored_group(journal, restored, group))
     for record in journal:
         source = record["source"]
         if source.parent.name == "conversations" and source.name.endswith((".db", "-wal", "-shm")):
