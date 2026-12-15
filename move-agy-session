@@ -363,7 +363,7 @@ def unlink_file_artifacts(sources, journal):
         record = next(record for record in journal if record["source"] == source)
 
         def unlink_and_record():
-            source.unlink()
+            os.unlink(source)
             record["removed"] = True
 
         defer_interrupts(unlink_and_record)
@@ -380,7 +380,7 @@ def withdraw_restored_group(journal, restored, group):
             continue
         try:
             if identity(source) == record["identity"]:
-                source.unlink()
+                os.unlink(source)
             restored.discard(id(record))
         except OSError as error:
             errors.append(f"{source}: {error}")
@@ -461,7 +461,7 @@ def rollback_artifacts(journal):
                 continue
         try:
             if (target.exists() or target.is_symlink()) and identity(target) == record["identity"]:
-                target.unlink()
+                os.unlink(target)
         except OSError as error:
             errors.append(f"{source}: {error}")
             blocked.add(id(record))

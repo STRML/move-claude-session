@@ -407,7 +407,7 @@ class AgyMoveE2E(unittest.TestCase):
     def test_sigterm_during_artifact_unlink_waits_for_its_journal_record(self):
         module = load_mover()
         source = Path(self.default, "conversations", SID + ".db")
-        original_unlink = module.Path.unlink
+        original_unlink = module.os.unlink
         received = []
         previous_handler = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGTERM, lambda *_: received.append("old handler"))
@@ -419,7 +419,7 @@ class AgyMoveE2E(unittest.TestCase):
             return result
 
         try:
-            with mock.patch.object(module.Path, "unlink", unlink_then_signal):
+            with mock.patch.object(module.os, "unlink", unlink_then_signal):
                 with mock.patch.dict(os.environ, {"HOME": self.home}):
                     with self.assertRaises(SystemExit):
                         module.move(SID, "sigint", False, True)
