@@ -427,7 +427,7 @@ class AgyMoveE2E(unittest.TestCase):
         wrapper = os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy-sigint")
         self.write_launcher(wrapper)
         os.chmod(wrapper, 0o755)
-        result = self.run_cli(SID, "sigint")
+        result = self.run_cli(SID, "sigint", "--resume")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy-sigint"), result.stdout)
         self.assertIn("cd " + str(self.workspace), result.stdout)
@@ -437,7 +437,7 @@ class AgyMoveE2E(unittest.TestCase):
     def test_resume_falls_back_to_named_home_when_wrapper_missing(self):
         os.unlink(os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy-sigint"))
         self.write_launcher(os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy"))
-        result = self.run_cli(SID, "sigint")
+        result = self.run_cli(SID, "sigint", "--resume")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("HOME=" + self.other_home, result.stdout)
         self.assertIn("--resume " + SID, result.stdout)
@@ -451,10 +451,19 @@ class AgyMoveE2E(unittest.TestCase):
         wrapper = os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy-sigint")
         self.write_launcher(wrapper)
         os.chmod(wrapper, 0o755)
-        result = self.run_cli(SID, "sigint")
+        result = self.run_cli(SID, "sigint", "--resume")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"workspace /gone/workspace is gone; resuming from {self.workspace.resolve()}", result.stderr)
         self.assert_launch(self.workspace, self.home)
+
+    def test_id_and_account_print_the_resume_command_without_launching(self):
+        wrapper = os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy-sigint")
+        self.write_launcher(wrapper)
+        os.chmod(wrapper, 0o755)
+        result = self.run_cli(SID, "sigint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--resume " + SID, result.stdout)
+        self.assertFalse(Path(self.home, "launch").exists())
 
     def write_launcher(self, path):
         Path(path).write_text(

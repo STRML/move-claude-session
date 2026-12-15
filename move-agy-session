@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """move-agy-session - move an Antigravity conversation between local accounts.
 
-Usage: move-agy-session [<conversation-id> <account>] [-n|--dry-run] [--force]
+Usage: move-agy-session [<conversation-id> <account>] [-n|--dry-run] [--force] [--resume]
        move-agy-session --list
+
+The picker opens the moved conversation in agy. With <id> <account> it prints the
+resume command; add --resume to open it there too.
 
 Accounts are HOME profiles. The default account uses ~/.gemini/antigravity-cli;
 named accounts use ~/.agy-<name>/.gemini/antigravity-cli.
@@ -11,6 +14,7 @@ named accounts use ~/.agy-<name>/.gemini/antigravity-cli.
 import curses
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -475,7 +479,7 @@ def move(session_id, target, dry, force):
     return entry
 
 
-def resume(target, session_id, entry):
+def resume(target, session_id, entry, launch):
     cwd = os.getcwd()
     recorded_workspace = workspace(entry)
     if recorded_workspace and os.path.isdir(recorded_workspace):
@@ -495,7 +499,9 @@ def resume(target, session_id, entry):
     printable = " ".join(command)
     if target != "default" and not wrapper:
         printable = f"env HOME={accounts()[target][1]} {printable}"
-    print(f"resume: cd {cwd} && {printable}")
+    print(f"resume: cd {shlex.quote(cwd)} && {printable}")
+    if not launch:
+        return 0
     try:
         return subprocess.call(command, cwd=cwd, env=env)
     except OSError as error:
@@ -503,7 +509,7 @@ def resume(target, session_id, entry):
 
 
 def main(argv):
-    dry = force = listing = False
+    dry = force = listing = launch = False
     args = []
     for arg in argv:
         if arg in ("-h", "--help"):
@@ -513,6 +519,8 @@ def main(argv):
             dry = True
         elif arg == "--force":
             force = True
+        elif arg == "--resume":
+            launch = True
         elif arg == "--list":
             listing = True
         elif arg.startswith("-"):
@@ -528,6 +536,7 @@ def main(argv):
         selected = picker("Move which conversation?", [(row, group) for row, group in rows])
         if selected is None:
             return 0
+        launch = True
         session_id = rows[selected][0].split()[0]
         targets = [name for name in accounts() if name != next(
             (account for account, sid, *_ in conversation_entries() if sid == session_id), None)]
@@ -543,10 +552,10 @@ def main(argv):
     elif len(args) == 2:
         session_id, target = args
     else:
-        die("usage: move-agy-session [<id> <account>] [-n|--dry-run] [--force]")
+        die("usage: move-agy-session [<id> <account>] [-n|--dry-run] [--force] [--resume]")
     entry = move(session_id, target, dry, force)
     if not dry:
-        return resume(target, session_id, entry)
+        return resume(target, session_id, entry, launch)
     return 0
 
 
