@@ -10,6 +10,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "move-agy-session")
 SID = "agy-conversation-001"
+INTERNAL = "agy-internal-002"
 
 
 class AgyMoveE2E(unittest.TestCase):
@@ -48,8 +49,14 @@ class AgyMoveE2E(unittest.TestCase):
         os.makedirs(os.path.join(root, "brain", SID), exist_ok=True)
         with open(os.path.join(root, "brain", SID, "note"), "wb") as fh:
             fh.write(b"brain")
-        metadata = {"conversations": {SID: {"WorkspaceURIs": [self.workspace.as_uri()],
-                                            "AppDataDir": "antigravity-cli"}}}
+        metadata = {"conversations": {
+            SID: {"summary": {"ID": SID, "Title": "Speed up CI", "Preview": "make CI faster",
+                              "WorkspaceURIs": [self.workspace.as_uri()], "AppDataDir": "antigravity-cli"},
+                  "is_internal": False},
+            INTERNAL: {"is_internal": True},
+        }}
+        with open(os.path.join(root, "conversations", INTERNAL + ".db"), "wb") as fh:
+            fh.write(b"internal")
         with open(os.path.join(root, "cache", "conversation_metadata.json"), "w") as fh:
             json.dump(metadata, fh)
         with open(os.path.join(root, "cache", "last_conversations.json"), "w") as fh:
@@ -163,7 +170,7 @@ class AgyMoveE2E(unittest.TestCase):
         db = os.path.join(self.other, "conversations", second + ".db")
         with open(db, "wb") as fh:
             fh.write(b"older")
-        metadata = {"conversations": {second: {"title": "Older fixture"}}}
+        metadata = {"conversations": {second: {"summary": {"Preview": "Older   fixture\nwith a second line"}}}}
         with open(os.path.join(self.other, "cache", "conversation_metadata.json"), "w") as fh:
             json.dump(metadata, fh)
         os.utime(db, (1, 1))
@@ -173,6 +180,9 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertIn("in this folder", result.stdout)
         self.assertIn("all conversations", result.stdout)
         self.assertLess(result.stdout.index("in this folder"), result.stdout.index("all conversations"))
+        self.assertIn("Speed up CI", result.stdout)
+        self.assertIn("Older fixture with a second line", result.stdout)
+        self.assertNotIn(INTERNAL, result.stdout)
 
     def test_resume_uses_workspace_and_named_account_wrapper(self):
         wrapper = os.path.join(self.env["PATH"].split(os.pathsep)[0], "agy-sigint")

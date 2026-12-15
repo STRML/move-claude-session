@@ -46,18 +46,26 @@ def accounts():
     return found
 
 
+def summary(entry):
+    value = entry.get("summary") if isinstance(entry, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
 def conversation_entries():
     rows = []
     for account, (root, _) in accounts().items():
         folder = root / "conversations"
         if not folder.is_dir():
             continue
+        try:
+            known = read_json(root / JSON_FILES[0], {"conversations": {}}).get("conversations", {})
+        except OSError:
+            known = {}
         for db in folder.glob("*.db"):
-            if db.name.endswith(("-wal", "-shm")):
+            entry = known.get(db.stem, {})
+            if isinstance(entry, dict) and entry.get("is_internal"):
                 continue
             try:
-                metadata = read_json(root / JSON_FILES[0], {"conversations": {}})
-                entry = metadata.get("conversations", {}).get(db.stem, {})
                 stamp = db.stat().st_mtime
             except OSError:
                 continue
@@ -75,7 +83,7 @@ def read_json(path, fallback):
 
 
 def workspace(entry):
-    uris = entry.get("WorkspaceURIs", []) if isinstance(entry, dict) else []
+    uris = summary(entry).get("WorkspaceURIs", [])
     if not isinstance(uris, list):
         return None
     for uri in uris:
@@ -155,7 +163,8 @@ def list_rows():
     for account, session_id, _, _, entry in entries:
         folder = workspace(entry)
         group = "in this folder" if folder and os.path.realpath(folder) == cwd else "all conversations"
-        label = entry.get("title") or entry.get("name") or session_id
+        info = summary(entry)
+        label = info.get("Title") or " ".join(str(info.get("Preview") or "").split())[:60] or session_id
         if session_id in used:
             continue
         used.add(session_id)
