@@ -1,4 +1,4 @@
-> Generated: 2026-12-15 | Base commit: d2503a7 | Token-lean codemap
+> Generated: 2026-12-15 | Base commit: 838b229 | Token-lean codemap
 
 # move-claude-session
 
@@ -8,7 +8,7 @@ Python 3 command-line scripts move Claude Code or Antigravity sessions; launcher
 
 | Purpose | Command |
 |---|---|
-| Tests | `python3 -m unittest discover -v tests` |
+| Tests | `python3 -m unittest discover tests` |
 | Move Claude session | `./move-claude-session <id> <account>` |
 | Move Antigravity conversation | `./move-agy-session <id> <account>` |
 
@@ -26,14 +26,15 @@ Python 3 command-line scripts move Claude Code or Antigravity sessions; launcher
 
 | File | Lines / KB | Read when... |
 |---|---:|---|
-| `agy.md` | 25 / 1.2 KB | Changing Antigravity move, cache, listing, or resume behavior |
+| `agy.md` | 29 / 1.7 KB | Changing Antigravity move, cache, listing, or resume behavior |
 
 ## System Flow
 
 ```text
 move-agy-session ─▶ parse args ─▶ list / move
                                   ├─▶ profile roots + artifact scan
-                                  ├─▶ stage, install, update caches, delete source
+                                  ├─▶ busy check ─▶ link artifacts ─▶ unlink source names
+                                  ├─▶ destination caches ─▶ source caches
                                   └─▶ resume agy in recorded workspace
 move-claude-session ─▶ parse args ─▶ Claude account/session transfer
 tests/ ─▶ subprocess launchers + temporary HOME fixtures
@@ -42,5 +43,7 @@ tests/ ─▶ subprocess launchers + temporary HOME fixtures
 ## Invariants & Seams
 
 - Antigravity account state lives below `~/.gemini/antigravity-cli` or `~/.agy-<name>/.gemini/antigravity-cli`.
+- The mover links all file artifacts before unlinking source names; rollback checks inode identity.
+- Cache changes run destination metadata, destination recents, source metadata, then source recents.
 - `tests/test_agy_e2e.py` drives the executable with an isolated HOME and PATH.
 - The two launchers are standalone scripts; there is no package manifest or runtime dependency.

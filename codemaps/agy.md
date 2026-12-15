@@ -1,4 +1,4 @@
-> Generated: 2026-12-15 | Base commit: d2503a7 | Token-lean codemap
+> Generated: 2026-12-15 | Base commit: 838b229 | Token-lean codemap
 
 # Antigravity mover
 
@@ -13,16 +13,17 @@
 ```text
 main ─▶ accounts + list_rows ─▶ move(id, target)
                               ├─▶ find source DB and artifact_paths
-                              ├─▶ check source/destination conversations + cache
-                              ├─▶ copy_artifacts and install at destination
-                              ├─▶ apply semantic changes to both caches
-                              ├─▶ recheck accounts + source artifacts
-                              ├─▶ remove source artifacts
+                              ├─▶ one busy check ─▶ artifact list
+                              ├─▶ link all files; move brain directory
+                              ├─▶ unlink source files in SQLite-safe order
+                              ├─▶ update destination caches, then source caches
+                              ├─▶ guarded cache/artifact rollback on failure
+                              ├─▶ report recreated source conversations/<id>.db* paths
                               └─▶ resume(target, id, cache entry)
 ```
 
-`JSON_FILES` names conversation metadata and last-conversation caches. `ARTIFACTS` names database, SQLite sidecars, annotations, implicit data, presence locks, and brain state. `workspace()` reads `WorkspaceURIs` from a metadata summary. `main()` also owns `--list`, dry-run, and interactive selection.
+`JSON_FILES` names conversation metadata and last-conversation caches. `ARTIFACTS` names the database, SQLite sidecars, annotations, implicit data, presence locks, and brain state. `workspace()` reads `WorkspaceURIs` from a metadata summary. `main()` also owns `--list`, dry-run, and interactive selection.
 
-Cache writes re-read each file and change only this conversation's entries. Rollback applies the inverse changes to the current cache contents, preserving unrelated entries.
+The cache pass snapshots the source entry and matching workspace keys once. Every cache write reads the current file, records pending intent, then atomically replaces it. Rollback is value-guarded and restores only values still owned by this move.
 
-Tests invoke the executable through `AgyMoveE2E.run_cli`; the fixture creates default and named accounts under a temporary HOME.
+`check_accounts_busy()` runs before artifact discovery; `--force` waives the check. Tests use `AgyMoveE2E.run_cli` and direct mover calls with default and named accounts under a temporary HOME.
