@@ -36,11 +36,11 @@ running agy. Two of the tool's mechanisms create them:
    it removes the destination entry if it still equals ours, restores each destination workspace to its previous value
    (or removes it if there was none) only where the value is still this id, and re-adds source keys only where they are
    absent. Then the artifacts are renamed back.
-5. **Accepted residual risk (stated in the README).** agy takes no lock, so an agy that starts after the second busy check
-   and writes a cache in the window between this tool's read and its replace of that same file loses that one write.
-   The window is one JSON read, modify and replace per file, after two busy checks. The tool refuses rather than
-   guesses in every other case. An interrupt between a replace and its record can leave one cache write unrolled-back;
-   the README says to re-run the move, which then finds the conversation in the destination.
+5. **Accepted residual risk (stated in the README).** agy takes no lock, so a process that starts after the busy check
+   can write a cache in the window between this tool's read and its replace of that file. No check run by this tool can
+   close a window against a process that starts after the check. SIGINT and SIGTERM are deferred until each cache replace
+   and journal record, and each artifact link or unlink and its journal record, finish. SIGKILL during a step is outside
+   this guarantee and can leave that step without a journal record.
 6. **Unchanged**: resume behaviour, `--list`, the picker, `.agy-default` reservation, quoting of the printed command.
 
 ## Review changes (fable-review, GO-WITH-CHANGES)
@@ -61,6 +61,12 @@ running agy. Two of the tool's mechanisms create them:
 7. **Matrix additions**: interrupt between link and unlink; undo refused because the source name reappeared; a stdlib
    sqlite3 WAL connection held open across the move (writes after the move land in the destination db; the source sweep
    reports recreated files); the dangling-workspace refusal.
+8. **Round 6 fixes**: defer SIGINT and SIGTERM around each cache replace plus journal append and each artifact link/unlink
+   plus its journal update; append cache records only after `atomic_json` returns and remove pending-intent handling.
+   Rollback removes destination database names before WAL and SHM names, matching the forward source unlink order. If a
+   source database name reappears, rollback keeps its WAL and SHM with the database in the destination. Placeholder
+   cleanup checks the placeholder's own recorded inode before rejecting its identity. New E2E cases cover rollback
+   removal failure, a reappeared database, real SIGINT/SIGTERM delivery, and a failed brain-directory rename.
 
 ## What goes
 

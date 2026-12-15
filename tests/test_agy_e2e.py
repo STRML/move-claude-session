@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import os
 import shlex
+import signal
 import sqlite3
 from pathlib import Path
 import shutil
@@ -381,16 +382,65 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
         self.assertTrue(all_linked_before_unlink)
 
+    def test_sigint_during_artifact_link_waits_for_its_journal_record(self):
+        module = load_mover()
+        original_link = module.os.link
+        previous_handler = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, lambda *_: None)
+
+        def link_then_signal(source, target, *args, **kwargs):
+            result = original_link(source, target, *args, **kwargs)
+            os.kill(os.getpid(), signal.SIGINT)
+            return result
+
+        try:
+            with mock.patch.object(module.os, "link", side_effect=link_then_signal):
+                with mock.patch.dict(os.environ, {"HOME": self.home}):
+                    with self.assertRaises(KeyboardInterrupt):
+                        module.move(SID, "sigint", False, True)
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+        self.assertIs(signal.getsignal(signal.SIGINT), previous_handler)
+        self.assertTrue(Path(self.default, "conversations", SID + ".db").exists())
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
+
+    def test_sigterm_during_artifact_unlink_waits_for_its_journal_record(self):
+        module = load_mover()
+        source = Path(self.default, "conversations", SID + ".db")
+        original_unlink = module.Path.unlink
+        received = []
+        previous_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, lambda *_: received.append("old handler"))
+
+        def unlink_then_signal(path, *args, **kwargs):
+            result = original_unlink(path, *args, **kwargs)
+            if Path(path) == source:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return result
+
+        try:
+            with mock.patch.object(module.Path, "unlink", unlink_then_signal):
+                with mock.patch.dict(os.environ, {"HOME": self.home}):
+                    with self.assertRaises(SystemExit):
+                        module.move(SID, "sigint", False, True)
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
+        self.assertEqual(received, [])
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous_handler)
+        self.assertTrue(source.exists())
+        self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
+
     def test_undo_refuses_to_replace_a_source_name_that_reappeared(self):
         module = load_mover()
         original_unlink = module.os.unlink
         source = Path(self.default, "conversations", SID + ".db")
+        source_shm = Path(str(source) + "-shm")
         destination = Path(self.other, "conversations", SID + ".db")
         injected = False
 
         def recreate_then_interrupt(path, *args, **kwargs):
             nonlocal injected
-            if Path(path) == source and not injected:
+            if Path(path) == source_shm and not injected:
                 original_unlink(path, *args, **kwargs)
                 source.write_bytes(b"new source connection")
                 injected = True
@@ -407,7 +457,39 @@ class AgyMoveE2E(unittest.TestCase):
         self.assertTrue(destination.exists())
         self.assertEqual(Path(self.other, "conversations", SID + ".db-wal").read_bytes(), b"wal")
         self.assertEqual(Path(self.other, "conversations", SID + ".db-shm").read_bytes(), b"shm")
+        self.assertFalse(Path(self.default, "conversations", SID + ".db-wal").exists())
+        self.assertFalse(Path(self.default, "conversations", SID + ".db-shm").exists())
         self.assertIn(str(source), error.getvalue())
+
+    def test_rollback_removes_database_before_sidecars(self):
+        module = load_mover()
+        destination = Path(self.other, "conversations")
+        original_unlink = module.os.unlink
+        removed = []
+
+        def fail_database_rollback(path, *args, **kwargs):
+            path = Path(path)
+            if path.parent == destination and path.name.startswith(SID + ".db"):
+                removed.append(path.name)
+                if path.name == SID + ".db":
+                    raise OSError("injected database rollback failure")
+            return original_unlink(path, *args, **kwargs)
+
+        original_replace = module.os.replace
+
+        def fail_cache_replace(source, target):
+            if Path(target) == Path(self.other, "cache/conversation_metadata.json"):
+                raise OSError("injected cache failure")
+            return original_replace(source, target)
+
+        with mock.patch.object(module.os, "replace", side_effect=fail_cache_replace), \
+                mock.patch.object(module.os, "unlink", side_effect=fail_database_rollback):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    module.move(SID, "sigint", False, True)
+        self.assertEqual(removed, [SID + ".db"])
+        self.assertTrue(Path(destination, SID + ".db-wal").exists())
+        self.assertTrue(Path(destination, SID + ".db-shm").exists())
 
     def test_failed_cache_replace_does_not_undo_another_writers_matching_entry(self):
         module = load_mover()
@@ -732,17 +814,40 @@ class AgyMoveE2E(unittest.TestCase):
             original_replace(source, destination)
             if Path(destination) == cache and not interrupted:
                 interrupted = True
-                raise KeyboardInterrupt
+                os.kill(os.getpid(), signal.SIGINT)
 
-        with mock.patch.object(module.os, "replace", side_effect=interrupt_after_replace):
-            with mock.patch.dict(os.environ, {"HOME": self.home}):
-                with self.assertRaises(KeyboardInterrupt):
-                    module.move(SID, "sigint", False, True)
+        previous_handler = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, lambda *_: None)
+        try:
+            with mock.patch.object(module.os, "replace", side_effect=interrupt_after_replace):
+                with mock.patch.dict(os.environ, {"HOME": self.home}):
+                    with self.assertRaises(KeyboardInterrupt):
+                        module.move(SID, "sigint", False, True)
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
         self.assertTrue(interrupted)
         self.assertIn(SID, json.loads(cache.read_text())["conversations"])
         destination_cache = Path(self.other, "cache/conversation_metadata.json")
         self.assertNotIn(SID, json.loads(destination_cache.read_text())["conversations"])
         self.assertFalse(Path(self.other, "conversations", SID + ".db").exists())
+
+    def test_failed_brain_rename_removes_its_placeholder(self):
+        module = load_mover()
+        brain = Path(self.default, "brain", SID)
+        destination = Path(self.other, "brain", SID)
+        original_rename = module.os.rename
+
+        def fail_brain_rename(source, target):
+            if Path(source) == brain:
+                raise OSError("injected brain rename failure")
+            return original_rename(source, target)
+
+        with mock.patch.object(module.os, "rename", side_effect=fail_brain_rename):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    module.move(SID, "sigint", False, True)
+        self.assertFalse(destination.exists())
+        self.assertTrue((brain / "note").exists())
 
     def test_default_profile_directory_is_ignored_once(self):
         reserved = Path(self.home, ".agy-default", ".gemini", "antigravity-cli")
