@@ -95,6 +95,16 @@ move-claude-session <session-id> school@server2
 | `--resume` | With `<account>@<host>`, open the moved session on that machine the way the picker does, instead of printing the command. |
 | `--list` | Print the picker's rows, with session IDs and groups, and exit. |
 
+## move-agy-session
+
+Move an Antigravity CLI conversation between local accounts with [move-agy-session](move-agy-session). From the repo root, install it with:
+
+```sh
+ln -s "$PWD/move-agy-session" ~/.local/bin/
+```
+
+Run `move-agy-session` for the picker, or `move-agy-session <id> <account>` to move directly. Add `-n` to preview or `--force` to overwrite destination files and move a running conversation. It carries the database and sidecars, annotations, implicit state, presence lock, brain directory, and matching entries in both conversation caches. It then resumes the conversation under the destination account.
+
 ## Accounts
 
 An account is any config dir in your home directory with a `projects/` folder in it. Nothing to configure.
